@@ -7,6 +7,7 @@ module Futhark.Passes
     gpuPipeline,
     seqmemPipeline,
     gpumemPipeline,
+    ascendMemPipeline,
     mcPipeline,
     mcmemPipeline,
   )
@@ -146,12 +147,10 @@ seqmemPipeline =
         simplifySeqMem
       ]
 
--- | Run 'gpuPipeline', then add memory information (and optimise
--- it a lot).
-gpumemPipeline :: Pipeline SOACS GPUMem
-gpumemPipeline =
-  gpuPipeline
-    >>> onePass GPU.explicitAllocations
+-- | Add explicit memory information to a GPU program.
+gpumemMemoryPipeline :: Pipeline GPU GPUMem
+gpumemMemoryPipeline =
+  onePass GPU.explicitAllocations
     >>> passes
       [ simplifyGPUMem,
         performCSE False,
@@ -173,6 +172,34 @@ gpumemPipeline =
         expandAllocations,
         simplifyGPUMem
       ]
+
+-- | Run 'gpuPipeline', then add memory information (and optimise
+-- it a lot).
+gpumemPipeline :: Pipeline SOACS GPUMem
+gpumemPipeline = gpuPipeline >>> gpumemMemoryPipeline
+
+-- | Pipeline for the Ascend backend.  For now we use the simpler
+-- full-flattening pipeline, without tiling, layout reordering, or
+-- GPUBody extraction.
+ascendPipeline :: Pipeline SOACS GPU
+ascendPipeline =
+  standardPipeline
+    >>> onePass (flattenSOACs ["only_full"])
+    >>> passes
+      [ simplifyGPU,
+        removeDeadFunctions,
+        addGlobalParams,
+        unstreamGPU,
+        simplifyGPU,
+        performCSE True,
+        addGrid,
+        simplifyGPU,
+        performCSE True
+      ]
+
+-- | Run 'ascendPipeline', then add memory information.
+ascendMemPipeline :: Pipeline SOACS GPUMem
+ascendMemPipeline = ascendPipeline >>> gpumemMemoryPipeline
 
 -- | Run 'standardPipeline' and then convert to multicore
 -- representation (and do a bunch of optimisation).

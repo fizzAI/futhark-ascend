@@ -89,6 +89,10 @@ test-interpret-soacs:
 test-interpret-gpu:
 	cabal run -- futhark test --interpret-gpu tests --exclude=autodiff
 
+# Compile and run focused tests with the experimental Ascend backend.
+test-ascend:
+	cabal run -- futhark test tests -c --backend=ascend tests/saxpy.fut tests/ascend
+
 # Compile and run all programs with the 'cuda' backend.
 test-cuda:
 	cabal run -- futhark test tests -c --backend=cuda --tuning=tuning_gpu

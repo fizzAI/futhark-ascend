@@ -13,6 +13,7 @@ module Futhark.Actions
     callGraphAction,
     impCodeGenAction,
     kernelImpCodeGenAction,
+    ascendImpCodeGenAction,
     multicoreImpCodeGenAction,
     webgpuImpCodeGenAction,
     metricsAction,
@@ -20,6 +21,7 @@ module Futhark.Actions
     compileCtoWASMAction,
     compileOpenCLAction,
     compileCUDAAction,
+    compileAscendAction,
     compileHIPAction,
     compileMulticoreAction,
     compileMulticoreToISPCAction,
@@ -51,6 +53,7 @@ import Futhark.Analysis.Interference qualified as Interference
 import Futhark.Analysis.LastUse qualified as LastUse
 import Futhark.Analysis.MemAlias qualified as MemAlias
 import Futhark.Analysis.Metrics
+import Futhark.CodeGen.Backends.Ascend qualified as Ascend
 import Futhark.CodeGen.Backends.CCUDA qualified as CCUDA
 import Futhark.CodeGen.Backends.COpenCL qualified as COpenCL
 import Futhark.CodeGen.Backends.CWebGPU qualified as CWebGPU
@@ -64,6 +67,7 @@ import Futhark.CodeGen.Backends.PyOpenCL qualified as PyOpenCL
 import Futhark.CodeGen.Backends.SequentialC qualified as SequentialC
 import Futhark.CodeGen.Backends.SequentialPython qualified as SequentialPy
 import Futhark.CodeGen.Backends.SequentialWASM qualified as SequentialWASM
+import Futhark.CodeGen.ImpGen.Ascend qualified as ImpGenAscend
 import Futhark.CodeGen.ImpGen.GPU qualified as ImpGenGPU
 import Futhark.CodeGen.ImpGen.Multicore qualified as ImpGenMulticore
 import Futhark.CodeGen.ImpGen.Sequential qualified as ImpGenSequential
@@ -204,6 +208,15 @@ kernelImpCodeGenAction =
     { actionName = "Compile imperative kernels",
       actionDescription = "Translate program into imperative IL with kernels and write it on standard output.",
       actionProcedure = liftIO . putStrLn . prettyString . snd <=< ImpGenGPU.compileProgHIP
+    }
+
+-- | Convert the program to Ascend ImpCode and print it to stdout.
+ascendImpCodeGenAction :: Action GPUMem
+ascendImpCodeGenAction =
+  Action
+    { actionName = "Compile imperative Ascend kernels",
+      actionDescription = "Translate program into imperative IL with Ascend kernels and write it on standard output.",
+      actionProcedure = liftIO . putStrLn . prettyString . snd <=< ImpGenAscend.compileProg
     }
 
 -- | Convert the program to CPU multicore ImpCode and print it to stdout.
@@ -445,6 +458,79 @@ compileHIPAction fcfg mode outpath =
         ToServer -> do
           liftIO $ T.writeFile cpath $ cPrependHeader $ HIP.asServer cprog
           runCC cpath outpath ["-O", "-std=c99"] ("-lm" : extra_options)
+
+-- | The @futhark ascend@ action.
+compileAscendAction :: FutharkConfig -> CompilerMode -> FilePath -> Action GPUMem
+compileAscendAction fcfg mode outpath =
+  Action
+    { actionName = "Compile to Ascend",
+      actionDescription = "Compile to C and Ascend C for Atlas A2/A3",
+      actionProcedure = helper
+    }
+  where
+    helper prog = do
+      (cprog, asc) <- handleWarnings fcfg $ do
+        (ws, cprog, asc) <- Ascend.compileProg versionString prog
+        pure (ws, (cprog, asc))
+      let cpath = outpath `addExtension` "c"
+          hpath = outpath `addExtension` "h"
+          jsonpath = outpath `addExtension` "json"
+          ascpath = outpath `addExtension` "asc"
+      case mode of
+        ToLibrary -> do
+          let (header, impl, manifest) = Ascend.asLibrary cprog
+          liftIO $ T.writeFile hpath $ cPrependHeader header
+          liftIO $ T.writeFile cpath $ cPrependHeader impl
+          liftIO $ T.writeFile ascpath $ cPrependHeader asc
+          liftIO $ T.writeFile jsonpath manifest
+        ToExecutable -> do
+          liftIO $ T.writeFile cpath $ cPrependHeader $ Ascend.asExecutable cprog
+          liftIO $ T.writeFile ascpath $ cPrependHeader asc
+          runAscendBuild cpath ascpath outpath
+        ToServer -> do
+          liftIO $ T.writeFile cpath $ cPrependHeader $ Ascend.asServer cprog
+          liftIO $ T.writeFile ascpath $ cPrependHeader asc
+          runAscendBuild cpath ascpath outpath
+
+runAscendBuild :: FilePath -> FilePath -> FilePath -> FutharkM ()
+runAscendBuild cpath ascpath outpath = do
+  let cobj = outpath ++ "_c.o"
+      ascobj = outpath ++ "_asc.o"
+      bisheng = fromMaybe "bisheng" $ lookup "BISHENG" unixEnvironment
+      cflags = cmdCFLAGS ["-O3", "-std=c99", "-fPIC"]
+      libdir = fromMaybe "" $ lookup "ASCEND_HOME_PATH" unixEnvironment
+      incdir
+        | null libdir = []
+        | otherwise = ["-I" ++ libdir ++ "/include"]
+      libflags
+        | null libdir = ["-lascendcl"]
+        | otherwise =
+            [ "-L" ++ libdir ++ "/lib64",
+              "-lascendcl",
+              "-Wl,-rpath," ++ libdir ++ "/lib64"
+            ]
+      runTool tool args = do
+        ret <- liftIO $ runProgramWithExitCode tool args mempty
+        case ret of
+          Left err ->
+            externalErrorS $ "Failed to run " ++ tool ++ ": " ++ show err
+          Right (ExitFailure code, _, err) ->
+            externalErrorS $
+              tool ++ " failed with code " ++ show code ++ ":\n" ++ err
+          Right (ExitSuccess, _, _) -> pure ()
+      link_args = [ascobj, cobj, "-o", outpath]
+  runTool
+    bisheng
+    ( ["-x", "asc", "--npu-arch=dav-2201", "-O2", "-fPIC", "-c", ascpath, "-o", ascobj]
+        ++ incdir
+    )
+  runTool (cmdCC) ([cpath, "-c", "-o", cobj] ++ cflags ++ incdir)
+  runTool
+    bisheng
+    ( ["--npu-arch=dav-2201"] ++ link_args ++ libflags ++ ["-lstdc++", "-lm", "-lpthread", "-ldl"]
+    )
+  liftIO $ removeFile cobj
+  liftIO $ removeFile ascobj
 
 -- | The @futhark multicore@ action.
 compileMulticoreAction :: FutharkConfig -> CompilerMode -> FilePath -> Action MCMem

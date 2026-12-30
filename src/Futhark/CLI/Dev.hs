@@ -555,6 +555,7 @@ commandLineOptions =
                 "opencl" -> Right $ GPUMemAction compileOpenCLAction
                 "hip" -> Right $ GPUMemAction compileHIPAction
                 "cuda" -> Right $ GPUMemAction compileCUDAAction
+                "ascend" -> Right $ GPUMemAction compileAscendAction
                 "wasm" -> Right $ SeqMemAction compileCtoWASMAction
                 "wasm-multicore" -> Right $ MCMemAction compileMulticoreToWASMAction
                 "ispc" -> Right $ MCMemAction compileMulticoreToISPCAction
@@ -565,7 +566,7 @@ commandLineOptions =
 
               Right $ \opts -> opts {futharkAction = action}
           )
-          "c|multicore|opencl|cuda|hip|python|pyopencl|webgpu"
+          "c|multicore|opencl|cuda|hip|ascend|python|pyopencl|webgpu"
       )
       "Run this compiler backend on pipeline result.",
     Option
@@ -584,6 +585,14 @@ commandLineOptions =
             opts {futharkAction = GPUMemAction $ \_ _ _ -> kernelImpCodeGenAction}
       )
       "Translate pipeline result to ImpGPU and write it on stdout.",
+    Option
+      []
+      ["compile-imp-ascend"]
+      ( NoArg $
+          Right $ \opts ->
+            opts {futharkAction = GPUMemAction $ \_ _ _ -> ascendImpCodeGenAction}
+      )
+      "Translate pipeline result to ImpAscend and write it on stdout.",
     Option
       []
       ["compile-imp-webgpu"]
@@ -808,6 +817,14 @@ commandLineOptions =
       gpumemPipeline
       []
       ["gpu-mem"],
+    pipelineOption
+      getSOACSProg
+      "GPUMem"
+      GPUMem
+      "Run the Ascend memory compilation pipeline"
+      ascendMemPipeline
+      []
+      ["ascend-mem"],
     pipelineOption
       getSOACSProg
       "Seq"

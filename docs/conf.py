@@ -459,6 +459,7 @@ man_pages: List[Tuple[str, str, str, List[Any], int]] = [
         [],
         1,
     ),
+    ("man/futhark-ascend", "futhark-ascend", "compile Futhark to Ascend", [], 1),
     ("man/futhark-cuda", "futhark-cuda", "compile Futhark to CUDA", [], 1),
     ("man/futhark-hip", "futhark-hip", "compile Futhark to HIP", [], 1),
     (

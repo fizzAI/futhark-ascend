@@ -26,6 +26,7 @@ module Futhark.CodeGen.RTS.C
     uniformH,
     ispcUtilH,
     backendsOpenclH,
+    backendsAscendH,
     backendsCudaH,
     backendsHipH,
     backendsCH,
@@ -157,6 +158,11 @@ contextPrototypesH = $(embedStringFile "rts/c/context_prototypes.h")
 backendsOpenclH :: T.Text
 backendsOpenclH = $(embedStringFile "rts/c/backends/opencl.h")
 {-# NOINLINE backendsOpenclH #-}
+
+-- | @rts/c/backends/ascend.h@
+backendsAscendH :: T.Text
+backendsAscendH = $(embedStringFile "rts/c/backends/ascend.h")
+{-# NOINLINE backendsAscendH #-}
 
 -- | @rts/c/backends/cuda.h@
 backendsCudaH :: T.Text

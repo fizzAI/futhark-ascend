@@ -44,6 +44,7 @@ extra-source-files:
     rts/c/context_prototypes.h
     rts/c/backends/c.h
     rts/c/backends/cuda.h
+    rts/c/backends/ascend.h
     rts/c/backends/hip.h
     rts/c/backends/multicore.h
     rts/c/backends/opencl.h
@@ -174,6 +175,7 @@ library
       Futhark.Builder.Class
       Futhark.CLI.Autotune
       Futhark.CLI.Bench
+      Futhark.CLI.Ascend
       Futhark.CLI.C
       Futhark.CLI.CUDA
       Futhark.CLI.Check
@@ -204,6 +206,8 @@ library
       Futhark.CLI.Test
       Futhark.CLI.WASM
       Futhark.CLI.WebGPU
+      Futhark.CodeGen.Backends.Ascend
+      Futhark.CodeGen.Backends.Ascend.Kernel
       Futhark.CodeGen.Backends.CCUDA
       Futhark.CodeGen.Backends.COpenCL
       Futhark.CodeGen.Backends.CWebGPU
@@ -242,6 +246,7 @@ library
       Futhark.CodeGen.RTS.WebGPU
       Futhark.CodeGen.RTS.WGSL
       Futhark.CodeGen.ImpCode
+      Futhark.CodeGen.ImpCode.Ascend
       Futhark.CodeGen.ImpCode.GPU
       Futhark.CodeGen.ImpCode.Kernels
       Futhark.CodeGen.ImpCode.Multicore
@@ -249,6 +254,7 @@ library
       Futhark.CodeGen.ImpCode.Sequential
       Futhark.CodeGen.ImpCode.WebGPU
       Futhark.CodeGen.ImpGen
+      Futhark.CodeGen.ImpGen.Ascend
       Futhark.CodeGen.ImpGen.CUDA
       Futhark.CodeGen.ImpGen.GPU
       Futhark.CodeGen.ImpGen.GPU.Base

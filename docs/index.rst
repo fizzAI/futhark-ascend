@@ -49,6 +49,7 @@ the `development blog <https://futhark-lang.org/blog.html>`_.
    man/futhark-bench.rst
    man/futhark-benchcmp.rst
    man/futhark-c.rst
+   man/futhark-ascend.rst
    man/futhark-cuda.rst
    man/futhark-dataset.rst
    man/futhark-doc.rst

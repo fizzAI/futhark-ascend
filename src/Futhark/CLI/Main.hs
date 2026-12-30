@@ -9,6 +9,7 @@ import Data.Text.IO qualified as T
 import Futhark.CLI.Autotune qualified as Autotune
 import Futhark.CLI.Bench qualified as Bench
 import Futhark.CLI.Benchcmp qualified as Benchcmp
+import Futhark.CLI.Ascend qualified as Ascend
 import Futhark.CLI.C qualified as C
 import Futhark.CLI.CUDA qualified as CCUDA
 import Futhark.CLI.Check qualified as Check
@@ -62,6 +63,7 @@ commands =
       ("c", (C.main, "Compile to sequential C.")),
       ("opencl", (OpenCL.main, "Compile to C calling OpenCL.")),
       ("cuda", (CCUDA.main, "Compile to C calling CUDA.")),
+      ("ascend", (Ascend.main, "Compile to C and Ascend C.")),
       ("hip", (HIP.main, "Compile to C calling HIP.")),
       ("multicore", (Multicore.main, "Compile to multicore C.")),
       ("python", (Python.main, "Compile to sequential Python.")),
