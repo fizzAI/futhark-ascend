@@ -2,7 +2,7 @@
 
 Add `futhark ascend` as an experimental, ahead-of-time backend. Generate C99 for the host and Ascend C for the NPU. Keep the existing Futhark C API, executable interface, and server protocol. Building Futhark and generating library sources must not require CANN, BiSheng, or a device.
 
-Start with the separated Vector (AIV) and Cube (AIC) architecture `dav-2201` on Atlas A2/A3, using CANN 8.5 as the initial toolchain to validate. Check the actual SoC before claiming support. This excludes the `3002` Atlas 200I/500 A2 devices. The first release uses only Vector cores and one device per context.
+Start with the separated Vector (AIV) and Cube (AIC) architecture `dav-2201` on Atlas A2/A3. Check the actual SoC before claiming support. This excludes the `3002` Atlas 200I/500 A2 devices. The first release uses only Vector cores and one device per context.
 
 **First acceptance test:** compile `tests/saxpy.fut` without changing the program. Its two maps should become one generated vector kernel with a scalar argument, two array inputs, and one output. Confirm the generated code performs multiply and add on the NPU, with no intermediate array in global memory. Check the existing three-element test as well as empty, full-tile, and multi-core inputs. This is a test of general map lowering, not a special case for SAXPY.
 
