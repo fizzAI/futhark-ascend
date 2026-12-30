@@ -4,6 +4,8 @@ module Futhark.CodeGen.ImpCode.Ascend
     HostOp (..),
     Kernel (..),
     KernelArg (..),
+    KernelFailure (..),
+    KernelKind (..),
     KernelOp (..),
     module Futhark.CodeGen.ImpCode,
     module Futhark.IR.GPU.Sizes,
@@ -36,11 +38,27 @@ data KernelArg
 data KernelOp = KernelOp
   deriving (Eq, Ord, Show)
 
--- | A logical, element-oriented kernel.  The body is generated for a
--- single logical element; tiling, vectorisation, and mapping onto
--- physical Vector cores happens later.
+-- | Information about a possible runtime failure in a kernel.
+data KernelFailure = KernelFailure
+  { kernelFailureError :: ErrorMsg Exp,
+    kernelFailureBacktrace :: String
+  }
+  deriving (Show)
+
+-- | How the kernel body is executed.
+data KernelKind
+  = -- | The body is executed once for each logical element.
+    ElementKernel
+  | -- | The body contains its own loops and is executed once.
+    BatchKernel
+  deriving (Eq, Ord, Show)
+
+-- | A logical kernel.  For an 'ElementKernel' the body is generated for
+-- a single logical element; for a 'BatchKernel' the body is executed
+-- once and contains all loops itself.
 data Kernel = Kernel
   { kernelName :: Name,
+    kernelKind :: KernelKind,
     -- | Number of logical elements, as an expression over host
     -- variables.
     kernelElements :: TExp Int64,
@@ -48,6 +66,7 @@ data Kernel = Kernel
     kernelFlat :: VName,
     -- | Captured arguments, in launch order.
     kernelArgs :: [KernelArg],
+    kernelFailures :: [KernelFailure],
     kernelBody :: Code KernelOp
   }
   deriving (Show)
@@ -60,6 +79,10 @@ data HostOp
   | GetSizeMax VName SizeClass
   | GetBookkeeping VName Bookkeeping
   deriving (Show)
+
+instance Pretty KernelKind where
+  pretty ElementKernel = "element"
+  pretty BatchKernel = "batch"
 
 instance Pretty Program where
   pretty (Program kernels host) =
@@ -79,7 +102,9 @@ instance Pretty Kernel where
     "ascend_kernel"
       <+> pretty (kernelName kernel)
       <+> braces
-        ( "n"
+        ( "kind"
+            <+> pretty (kernelKind kernel)
+            </> "n"
             <+> braces (pretty (kernelElements kernel))
             </> "flat"
             <+> pretty (kernelFlat kernel)

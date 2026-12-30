@@ -3,6 +3,10 @@
 #include <acl/acl.h>
 #include <pthread.h>
 
+#define FUTHARK_ASCEND_FAILURE_ARGS 256
+
+extern int futhark_ascend_copy_lmad(void* stream, int32_t elem_size, void* dst, int64_t doff, void* src, int64_t soff, int32_t rank, const int64_t* shape, const int64_t* dststrides, const int64_t* srcstrides);
+
 // AscendCL runtime initialisation is process-wide, while devices,
 // contexts, and streams belong to individual Futhark contexts.
 static pthread_mutex_t ascend_runtime_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -123,6 +127,8 @@ struct futhark_context {
   int ascend_runtime_held;
   aclrtContext ascend_ctx;
   aclrtStream stream;
+  void *failure_flag_dev;
+  void *failure_args_dev;
   int32_t dev_id;
   size_t max_vector_cores;
   size_t max_ub_bytes;
@@ -183,6 +189,33 @@ static int ascend_sync(struct futhark_context *ctx) {
   if (ctx->stream != NULL) {
     ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
   }
+  return FUTHARK_SUCCESS;
+}
+
+static int ascend_failure_read(struct futhark_context *ctx,
+                               int32_t *failure_idx, int64_t args[]) {
+  *failure_idx = -1;
+  if (ctx->failure_flag_dev == NULL) {
+    return FUTHARK_SUCCESS;
+  }
+  ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
+  int32_t idx = -1;
+  ASCEND_SUCCEED_OR_RETURN(
+      aclrtMemcpy(&idx, sizeof(idx), ctx->failure_flag_dev, sizeof(idx),
+                  ACL_MEMCPY_DEVICE_TO_HOST));
+  if (idx >= 0) {
+    ASCEND_SUCCEED_OR_RETURN(
+        aclrtMemcpy(args,
+                    sizeof(int64_t) * FUTHARK_ASCEND_FAILURE_ARGS,
+                    ctx->failure_args_dev,
+                    sizeof(int64_t) * FUTHARK_ASCEND_FAILURE_ARGS,
+                    ACL_MEMCPY_DEVICE_TO_HOST));
+    int32_t none = -1;
+    ASCEND_SUCCEED_OR_RETURN(
+        aclrtMemcpy(ctx->failure_flag_dev, sizeof(none), &none, sizeof(none),
+                    ACL_MEMCPY_HOST_TO_DEVICE));
+  }
+  *failure_idx = idx;
   return FUTHARK_SUCCESS;
 }
 
@@ -384,6 +417,27 @@ static int ascend_device_setup(struct futhark_context *ctx) {
     return 1;
   }
 
+  aclError fe = aclrtMalloc(&ctx->failure_flag_dev, sizeof(int32_t),
+                            ACL_MEM_MALLOC_HUGE_FIRST);
+  if (fe != ACL_SUCCESS) {
+    set_error(ctx, strdup("Failed to allocate Ascend failure flag buffer.\n"));
+    return 1;
+  }
+  fe = aclrtMalloc(&ctx->failure_args_dev,
+                   sizeof(int64_t) * FUTHARK_ASCEND_FAILURE_ARGS,
+                   ACL_MEM_MALLOC_HUGE_FIRST);
+  if (fe != ACL_SUCCESS) {
+    set_error(ctx, strdup("Failed to allocate Ascend failure arguments buffer.\n"));
+    return 1;
+  }
+  int32_t no_failure = -1;
+  fe = aclrtMemcpy(ctx->failure_flag_dev, sizeof(no_failure), &no_failure,
+                   sizeof(no_failure), ACL_MEMCPY_HOST_TO_DEVICE);
+  if (fe != ACL_SUCCESS) {
+    set_error(ctx, strdup("Failed to initialise Ascend failure flag buffer.\n"));
+    return 1;
+  }
+
   for (int i = 0; i < NUM_TUNING_PARAMS; i++) {
     const char *size_class = cfg->tuning_params[i].class;
     int64_t *size_value = &cfg->tuning_params[i].val;
@@ -424,6 +478,8 @@ int backend_context_setup(struct futhark_context *ctx) {
   ctx->ascend_runtime_held = 0;
   ctx->ascend_ctx = NULL;
   ctx->stream = NULL;
+  ctx->failure_flag_dev = NULL;
+  ctx->failure_args_dev = NULL;
   ctx->dev_id = 0;
 
   if (ascend_acquire_runtime(ctx) != 0) {
@@ -436,6 +492,18 @@ int backend_context_setup(struct futhark_context *ctx) {
 }
 
 void backend_context_teardown(struct futhark_context *ctx) {
+  if (ctx->failure_flag_dev != NULL) {
+    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+      (void)aclrtFree(ctx->failure_flag_dev);
+    }
+    ctx->failure_flag_dev = NULL;
+  }
+  if (ctx->failure_args_dev != NULL) {
+    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+      (void)aclrtFree(ctx->failure_args_dev);
+    }
+    ctx->failure_args_dev = NULL;
+  }
   if (ctx->stream != NULL) {
     if (ascend_set_context(ctx) == ACL_SUCCESS) {
       (void)aclrtSynchronizeStream(ctx->stream);
