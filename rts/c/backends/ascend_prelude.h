@@ -85,6 +85,11 @@ __aicore__ inline half futhark_half_from_bits(uint16_t bits) {
   u.u = bits;
   return u.h;
 }
+inline half futhark_half_from_bits_host(uint16_t bits) {
+  union futhark_f16bits u;
+  u.u = bits;
+  return u.h;
+}
 __aicore__ inline uint16_t futhark_half_to_bits(half x) {
   union futhark_f16bits u;
   u.h = x;

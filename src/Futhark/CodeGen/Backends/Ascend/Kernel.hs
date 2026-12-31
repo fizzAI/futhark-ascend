@@ -1046,6 +1046,8 @@ renderKernel kernel st rplans wplans vecops =
             ]
               ++ [ case arg of
                      Ascend.MemKArg {} -> "(GM_ADDR)" ++ wrapperParamName i arg
+                     Ascend.ScalarKArg _ (FloatType Float16) ->
+                       "(half)(" ++ wrapperParamName i arg ++ ")"
                      Ascend.ScalarKArg {} -> wrapperParamName i arg
                    | (i, arg) <- kargs
                  ]
@@ -1064,7 +1066,7 @@ wrapperParamName i (Ascend.ScalarKArg {}) = "arg" ++ show i
 wrapperParamName i (Ascend.MemKArg {}) = "mem" ++ show i
 
 wrapperParamType :: Ascend.KernelArg -> String
-wrapperParamType (Ascend.ScalarKArg _ (FloatType Float16)) = "uint16_t"
+wrapperParamType (Ascend.ScalarKArg _ (FloatType Float16)) = "float"
 wrapperParamType (Ascend.ScalarKArg _ pt) = cType pt
 wrapperParamType (Ascend.MemKArg _ _) = "void*"
 
@@ -1653,8 +1655,8 @@ scalarCall deviceFuns kernel fname args =
       ("smul_hi16", [x, y]) -> Just ("(int32_t)(((int32_t)(int16_t)(" ++ x ++ ") * (int32_t)(int16_t)(" ++ y ++ ")) >> 16)")
       ("smul_hi32", [x, y]) -> Just ("futhark_smul_hi32((int32_t)(" ++ x ++ "), (int32_t)(" ++ y ++ "))")
       ("smul_hi64", [x, y]) -> Just ("futhark_smul_hi64((int64_t)(" ++ x ++ "), (int64_t)(" ++ y ++ "))")
-      ("umad_hi8", [x, y, z]) -> Just ("(int8_t)((uint8_t)(futhark_umul_hi32((uint32_t)((uint8_t)(" ++ x ++ ")), (uint32_t)((uint8_t)(" ++ y ++ "))) + (uint32_t)((uint8_t)(" ++ z ++ "))))")
-      ("umad_hi16", [x, y, z]) -> Just ("(int16_t)((uint16_t)(futhark_umul_hi32((uint32_t)((uint16_t)(" ++ x ++ ")), (uint32_t)((uint16_t)(" ++ y ++ "))) + (uint32_t)((uint16_t)(" ++ z ++ "))))")
+      ("umad_hi8", [x, y, z]) -> Just ("(int8_t)((uint8_t)(((uint32_t)((uint8_t)(" ++ x ++ ")) * (uint32_t)((uint8_t)(" ++ y ++ ")) >> 8) + (uint32_t)((uint8_t)(" ++ z ++ "))))")
+      ("umad_hi16", [x, y, z]) -> Just ("(int16_t)((uint16_t)(((uint32_t)((uint16_t)(" ++ x ++ ")) * (uint32_t)((uint16_t)(" ++ y ++ ")) >> 16) + (uint32_t)((uint16_t)(" ++ z ++ "))))")
       ("umad_hi32", [x, y, z]) -> Just ("(int32_t)((uint32_t)(futhark_umul_hi32((uint32_t)(" ++ x ++ "), (uint32_t)(" ++ y ++ "))) + (uint32_t)(" ++ z ++ "))")
       ("umad_hi64", [x, y, z]) -> Just ("(int64_t)((uint64_t)(futhark_umul_hi64((uint64_t)(" ++ x ++ "), (uint64_t)(" ++ y ++ "))) + (uint64_t)(" ++ z ++ "))")
       ("smad_hi8", [x, y, z]) -> Just ("(int8_t)(((int32_t)(int8_t)(" ++ x ++ ") * (int32_t)(int8_t)(" ++ y ++ ") >> 8) + (int32_t)(int8_t)(" ++ z ++ "))")
@@ -1839,7 +1841,7 @@ scalarWrapper kernel =
           ++ [ case arg of
                  Ascend.MemKArg {} -> "(GM_ADDR)" ++ wrapperParamName i arg
                  Ascend.ScalarKArg _ (FloatType Float16) ->
-                   "futhark_half_from_bits((uint16_t)" ++ wrapperParamName i arg ++ ")"
+                   "(half)(" ++ wrapperParamName i arg ++ ")"
                  Ascend.ScalarKArg {} -> wrapperParamName i arg
                | (i, arg) <- kargs
              ]
