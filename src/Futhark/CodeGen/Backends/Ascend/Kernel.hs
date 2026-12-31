@@ -1248,7 +1248,11 @@ renderScalarCode deviceFuns kernel mret depth = go
           case mapM constDim dims of
             Just ds ->
               let n = max 1 (product ds)
-               in pure ["  " ++ cType pt ++ " " ++ localIdent v ++ "[" ++ show n ++ "];"]
+                  storage = localIdent v ++ "_storage"
+               in pure
+                    [ "  " ++ cType pt ++ " " ++ storage ++ "[" ++ show n ++ "];",
+                      "  " ++ cType pt ++ "* " ++ localIdent v ++ " = " ++ storage ++ ";"
+                    ]
             Nothing ->
               compilerLimitationS
                 "Ascend scalar kernel does not yet support dynamically sized kernel-local arrays."
