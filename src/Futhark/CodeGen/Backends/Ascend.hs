@@ -31,8 +31,7 @@ import Language.C.Syntax qualified as C
 copyKernelSource :: String
 copyKernelSource =
   unlines
-    [ "using namespace AscendC;",
-      "template<typename T>",
+    [ "template<typename T>",
       "__aicore__ inline void futhark_copy_lmad_body(GM_ADDR dst, GM_ADDR src, int64_t doff, int64_t soff, int32_t rank,",
       "  int64_t s0, int64_t s1, int64_t s2, int64_t s3, int64_t s4, int64_t s5, int64_t s6, int64_t s7,",
       "  int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t d4, int64_t d5, int64_t d6, int64_t d7,",
@@ -60,7 +59,6 @@ copyKernelSource =
       "  int64_t d0, int64_t d1, int64_t d2, int64_t d3, int64_t d4, int64_t d5, int64_t d6, int64_t d7,",
       "  int64_t r0, int64_t r1, int64_t r2, int64_t r3, int64_t r4, int64_t r5, int64_t r6, int64_t r7) {",
       "  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);",
-      "  if (GetBlockIdx() != 0) return;",
       "  if (elem_size == 1) futhark_copy_lmad_body<uint8_t>(dst, src, doff, soff, rank, s0,s1,s2,s3,s4,s5,s6,s7, d0,d1,d2,d3,d4,d5,d6,d7, r0,r1,r2,r3,r4,r5,r6,r7);",
       "  else if (elem_size == 2) futhark_copy_lmad_body<uint16_t>(dst, src, doff, soff, rank, s0,s1,s2,s3,s4,s5,s6,s7, d0,d1,d2,d3,d4,d5,d6,d7, r0,r1,r2,r3,r4,r5,r6,r7);",
       "  else if (elem_size == 4) futhark_copy_lmad_body<uint32_t>(dst, src, doff, soff, rank, s0,s1,s2,s3,s4,s5,s6,s7, d0,d1,d2,d3,d4,d5,d6,d7, r0,r1,r2,r3,r4,r5,r6,r7);",
@@ -377,8 +375,9 @@ writeScalarAscend mem i t "device" _ val = do
   GC.item [C.citem|$ty:t $id:val' = $exp:val;|]
   p <- GC.provenanceExp
   GC.stm
-    [C.cstm|if ((err = ascend_scalar_to_device(ctx, $exp:p, $exp:mem,
-                                               $exp:i * sizeof($ty:t), sizeof($ty:t), &$id:val')) != 0)
+    [C.cstm|if ((err = ascend_memcpy_h2d(ctx, $exp:p, $exp:mem,
+                                        $exp:i * sizeof($ty:t), &$id:val', 0,
+                                        sizeof($ty:t))) != 0)
             { goto cleanup; }|]
 writeScalarAscend _ _ _ space _ _ =
   error $ "Cannot write to '" ++ space ++ "' memory space."
@@ -389,8 +388,9 @@ readScalarAscend mem i t "device" _ = do
   GC.decl [C.cdecl|$ty:t $id:val;|]
   p <- GC.provenanceExp
   GC.stm
-    [C.cstm|if ((err = ascend_scalar_from_device(ctx, $exp:p, &$id:val, $exp:mem,
-                                                 $exp:i * sizeof($ty:t), sizeof($ty:t))) != 0)
+    [C.cstm|if ((err = ascend_memcpy_d2h(ctx, $exp:p, &$id:val, 0,
+                                        $exp:mem, $exp:i * sizeof($ty:t),
+                                        sizeof($ty:t))) != 0)
             { goto cleanup; }|]
   pure [C.cexp|$id:val|]
 readScalarAscend _ _ _ space _ =
@@ -465,73 +465,71 @@ copyBulk is_device desc fun _sync t shape dst (Count dstoff, dststrides) src (Co
                              $exp:src, $exp:srcoff', $exp:nbytes);
             if (err != 0) { $stm:failure } }
         |]
-      pad n xs = xs ++ replicate (n - length xs) [C.cexp|0|]
-      to_device = fun == "ascend_memcpy_h2d"
-      to_device_int :: Int
-      to_device_int = if to_device then 1 else 0
-      (host_ptr, host_off, host_strides) =
-        if to_device
-          then (src, srcoff, [C.cexp|copy_src_strides|])
-          else (dst, dstoff, [C.cexp|copy_dst_strides|])
-      (dev_ptr, dev_off, dev_strides) =
-        if to_device
-          then (dst, dstoff, [C.cexp|copy_dst_strides|])
-          else (src, srcoff, [C.cexp|copy_src_strides|])
+      too_high =
+        [C.cstm|
+          { set_error(ctx, msgprintf("Ascend backend does not support %s copy rank > 8.\n",
+                                     $string:desc));
+            err = 1;
+            $stm:failure; }
+        |]
   if r == 0
     then GC.stm call
-    else do
-      let shape_inits = [[C.cinit|$exp:e|] | e <- shape_exps]
-          dst_inits = [[C.cinit|$exp:e|] | e <- dststr_exps]
-          src_inits = [[C.cinit|$exp:e|] | e <- srcstr_exps]
-          shape8 = pad 8 shape_exps
-          dst8 = pad 8 dststr_exps
-          src8 = pad 8 srcstr_exps
-          shape8_inits = [[C.cinit|$exp:e|] | e <- shape8]
-          dst8_inits = [[C.cinit|$exp:e|] | e <- dst8]
-          src8_inits = [[C.cinit|$exp:e|] | e <- src8]
-      if is_device
-        then
-          GC.stm
-            [C.cstm|
-              {
-                typename int64_t copy_shape[8] = { $inits:shape8_inits };
-                typename int64_t copy_dst_strides[8] = { $inits:dst8_inits };
-                typename int64_t copy_src_strides[8] = { $inits:src8_inits };
-                if (lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
-                  $stm:call
-                } else if ($int:r <= 8) {
-                  err = futhark_ascend_copy_lmad(ctx->stream, $int:pbytes, $exp:dst, $exp:dstoff,
-                                                 $exp:src, $exp:srcoff, $int:r,
-                                                 copy_shape, copy_dst_strides, copy_src_strides);
-                  if (err != 0) { $stm:failure }
-                } else {
-                  set_error(ctx, msgprintf("Ascend backend does not support device copy rank > 8.\n"));
-                  err = 1;
-                  $stm:failure;
-                }
-              }
-            |]
-        else
-          GC.stm
-            [C.cstm|
-              {
-                typename int64_t copy_shape[$int:r] = { $inits:shape_inits };
-                typename int64_t copy_dst_strides[$int:r] = { $inits:dst_inits };
-                typename int64_t copy_src_strides[$int:r] = { $inits:src_inits };
-                if (lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
-                  $stm:call
-                } else if ($int:r <= 8) {
-                  err = ascend_copy_lmad_host(
-                    ctx, $int:to_device_int, $int:pbytes,
-                    $exp:host_ptr, $exp:host_off,
-                    $exp:dev_ptr, $exp:dev_off,
-                    $int:r, copy_shape,
-                    $exp:dev_strides, $exp:host_strides);
-                  if (err != 0) { $stm:failure }
-                } else {
-                  set_error(ctx, msgprintf("Ascend backend does not support %s copy rank > 8.\n", $string:desc));
-                  err = 1;
-                  $stm:failure
-                }
-              }
-            |]
+    else
+      if r > 8
+        then GC.stm too_high
+        else do
+          let shape_inits = [[C.cinit|$exp:e|] | e <- shape_exps]
+              dst_inits = [[C.cinit|$exp:e|] | e <- dststr_exps]
+              src_inits = [[C.cinit|$exp:e|] | e <- srcstr_exps]
+              pad8 xs = xs ++ replicate (8 - length xs) [C.cexp|0|]
+              shape8 = [[C.cinit|$exp:e|] | e <- pad8 shape_exps]
+              dst8 = [[C.cinit|$exp:e|] | e <- pad8 dststr_exps]
+              src8 = [[C.cinit|$exp:e|] | e <- pad8 srcstr_exps]
+              to_device = fun == "ascend_memcpy_h2d"
+              to_device_int :: Int
+              to_device_int = if to_device then 1 else 0
+              (host_ptr, host_off, host_strides) =
+                if to_device
+                  then (src, srcoff, [C.cexp|copy_src_strides|])
+                  else (dst, dstoff, [C.cexp|copy_dst_strides|])
+              (dev_ptr, dev_off, dev_strides) =
+                if to_device
+                  then (dst, dstoff, [C.cexp|copy_dst_strides|])
+                  else (src, srcoff, [C.cexp|copy_src_strides|])
+          GC.stm $
+            if is_device
+              then
+                [C.cstm|
+                  {
+                    typename int64_t copy_shape[8] = { $inits:shape8 };
+                    typename int64_t copy_dst_strides[8] = { $inits:dst8 };
+                    typename int64_t copy_src_strides[8] = { $inits:src8 };
+                    if (lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
+                      $stm:call
+                    } else {
+                      err = futhark_ascend_copy_lmad(ctx->stream, $int:pbytes, $exp:dst, $exp:dstoff,
+                                                     $exp:src, $exp:srcoff, $int:r,
+                                                     copy_shape, copy_dst_strides, copy_src_strides);
+                      if (err != 0) { $stm:failure }
+                    }
+                  }
+                |]
+              else
+                [C.cstm|
+                  {
+                    typename int64_t copy_shape[$int:r] = { $inits:shape_inits };
+                    typename int64_t copy_dst_strides[$int:r] = { $inits:dst_inits };
+                    typename int64_t copy_src_strides[$int:r] = { $inits:src_inits };
+                    if (lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
+                      $stm:call
+                    } else {
+                      err = ascend_copy_lmad_host(
+                        ctx, $int:to_device_int, $int:pbytes,
+                        $exp:host_ptr, $exp:host_off,
+                        $exp:dev_ptr, $exp:dev_off,
+                        $int:r, copy_shape,
+                        $exp:dev_strides, $exp:host_strides);
+                      if (err != 0) { $stm:failure }
+                    }
+                  }
+                |]

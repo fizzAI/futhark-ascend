@@ -415,7 +415,7 @@ __aicore__ inline float futhark_trunc32(LocalTensor<float> a, LocalTensor<float>
 FUTHARK_VMATH_UNARY32(erf)
 FUTHARK_VMATH_UNARY32(erfc)
 FUTHARK_VMATH_UNARY32(lgamma)
-__aicore__ inline float futhark_sign32(LocalTensor<float> a, LocalTensor<float> b, float x) {
+__aicore__ inline float futhark_sign32(float x) {
   if (futhark_isnan32(x)) return x;
   if (x > 0.0f) return 1.0f;
   if (x < 0.0f) return -1.0f;

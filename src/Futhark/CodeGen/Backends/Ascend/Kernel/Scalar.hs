@@ -550,8 +550,8 @@ scalarUnOp op x = case op of
   FAbs _ -> "futhark_fabs32(" ++ x ++ ")"
   SSignum _ -> "((" ++ x ++ " > 0 ? 1 : 0) - (" ++ x ++ " < 0 ? 1 : 0))"
   USignum _ -> "((" ++ x ++ " != 0) ? 1 : 0)"
-  FSignum Float16 -> "futhark_f2h(futhark_sign32(futhark_math_a, futhark_math_b, futhark_h2f(" ++ x ++ ")))"
-  FSignum _ -> "futhark_sign32(futhark_math_a, futhark_math_b, " ++ x ++ ")"
+  FSignum Float16 -> "futhark_f2h(futhark_sign32(futhark_h2f(" ++ x ++ ")))"
+  FSignum _ -> "futhark_sign32(" ++ x ++ ")"
 
 kernelCallArg :: ScalarContext -> Arg -> String
 kernelCallArg ctx (ExpArg e) = scalarExp ctx e
@@ -618,7 +618,7 @@ scalarCall ctx fname args =
       ("fabs32", [x]) -> Just ("futhark_fabs32(" ++ x ++ ")")
       ("isinf32", [x]) -> Just ("futhark_isinf32(" ++ x ++ ")")
       ("isnan32", [x]) -> Just ("futhark_isnan32(" ++ x ++ ")")
-      ("sign32", [x]) -> Just (ucall "futhark_sign32" x)
+      ("sign32", [x]) -> Just ("futhark_sign32(" ++ x ++ ")")
       ("cbrt32", [x]) -> Just ("futhark_cbrt32(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ")")
       ("nextafter32", [x, y]) -> Just ("futhark_nextafter32(" ++ x ++ ", " ++ y ++ ")")
       ("copysign32", [x, y]) -> Just ("futhark_copysign32(" ++ x ++ ", " ++ y ++ ")")

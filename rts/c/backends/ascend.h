@@ -369,22 +369,6 @@ static int ascend_copy_lmad_host(struct futhark_context *ctx,
   return FUTHARK_SUCCESS;
 }
 
-static int ascend_scalar_to_device(struct futhark_context *ctx,
-                                   const char *provenance,
-                                   void *dst, size_t offset,
-                                   size_t size, void *src) {
-  return ascend_memcpy_h2d(ctx, provenance, dst, (int64_t)offset,
-                           (const unsigned char *)src, 0, (int64_t)size);
-}
-
-static int ascend_scalar_from_device(struct futhark_context *ctx,
-                                     const char *provenance,
-                                     void *dst, void *src,
-                                     size_t offset, size_t size) {
-  return ascend_memcpy_d2h(ctx, provenance, (unsigned char *)dst, 0,
-                           src, (int64_t)offset, (int64_t)size);
-}
-
 static int ascend_device_setup(struct futhark_context *ctx) {
   struct futhark_context_config *cfg = ctx->cfg;
   uint32_t count = 0;
