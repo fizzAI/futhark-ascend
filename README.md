@@ -1,3 +1,5 @@
+# WARNING: ALMOST ENTIRELY VIBECODED. DO NOT TRUST FOR PRODUCTION USAGE OR MERGING TO UPSTREAM.
+
 <img src="assets/logo.svg" height="50px"/> The Futhark Programming Language
 ==========
 
