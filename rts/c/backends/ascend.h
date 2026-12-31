@@ -15,6 +15,11 @@ static int ascend_runtime_owned = 0;
 
 static const int bad = 1;
 
+static const char *ascend_recent_error(void) {
+  const char *e = aclGetRecentErrMsg();
+  return e == NULL ? "Unknown" : e;
+}
+
 #define ASCEND_SUCCEED_FATAL(e) ascend_succeed_fatal(e, #e, __FILE__, __LINE__)
 #define ASCEND_SUCCEED_NONFATAL(e) ascend_succeed_nonfatal(e, #e, __FILE__, __LINE__)
 #define ASCEND_SUCCEED_OR_RETURN(e)             \
@@ -29,24 +34,16 @@ static const int bad = 1;
 static inline void ascend_succeed_fatal(aclError res, const char *call,
                                         const char *file, int line) {
   if (res != ACL_SUCCESS) {
-    const char *recent = aclGetRecentErrMsg();
-    if (recent == NULL) {
-      recent = "Unknown";
-    }
     futhark_panic(-1, "%s:%d: AscendCL call\n  %s\nfailed with error code %d (%s)\n",
-                  file, line, call, (int)res, recent);
+                  file, line, call, (int)res, ascend_recent_error());
   }
 }
 
 static char *ascend_succeed_nonfatal(aclError res, const char *call,
                                      const char *file, int line) {
   if (res != ACL_SUCCESS) {
-    const char *recent = aclGetRecentErrMsg();
-    if (recent == NULL) {
-      recent = "Unknown";
-    }
     return msgprintf("%s:%d: AscendCL call\n  %s\nfailed with error code %d (%s)\n",
-                     file, line, call, (int)res, recent);
+                     file, line, call, (int)res, ascend_recent_error());
   }
   return NULL;
 }
@@ -152,7 +149,7 @@ static int ascend_acquire_runtime(struct futhark_context *ctx) {
     if (err != ACL_SUCCESS) {
       pthread_mutex_unlock(&ascend_runtime_mutex);
       set_error(ctx, msgprintf("aclInit failed with error code %d (%s).\n",
-                               (int)err, aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "Unknown"));
+                               (int)err, ascend_recent_error()));
       return 1;
     }
     ascend_runtime_owned = 1;
@@ -238,16 +235,14 @@ static int ascend_alloc(struct futhark_context *ctx, FILE *log,
   }
   aclError e = ascend_set_context(ctx);
   if (e != ACL_SUCCESS) {
-    set_error(ctx, msgprintf("ascend_alloc: %s\n",
-                             aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "AscendCL error"));
+    set_error(ctx, msgprintf("ascend_alloc: %s\n", ascend_recent_error()));
     return FUTHARK_OUT_OF_MEMORY;
   }
   void *p = NULL;
   e = aclrtMalloc(&p, size, ACL_MEM_MALLOC_HUGE_FIRST);
   if (e != ACL_SUCCESS) {
     set_error(ctx, msgprintf("Failed to allocate %lld bytes of device memory (%s).\n",
-                             (long long)size,
-                             aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "AscendCL error"));
+                             (long long)size, ascend_recent_error()));
     return FUTHARK_OUT_OF_MEMORY;
   }
   *mem_out = p;
@@ -262,10 +257,13 @@ static void ascend_free(struct futhark_context *ctx, void *mem,
   if (mem == NULL) {
     return;
   }
-  if (ascend_set_context(ctx) == ACL_SUCCESS) {
-    (void)ascend_sync(ctx);
-    (void)aclrtFree(mem);
+  if (ascend_set_context(ctx) != ACL_SUCCESS) {
+    return;
   }
+  if (ctx->stream != NULL) {
+    (void)aclrtSynchronizeStream(ctx->stream);
+  }
+  (void)aclrtFree(mem);
 }
 
 static int ascend_memcpy_d2d(struct futhark_context *ctx,
@@ -431,8 +429,7 @@ static int ascend_device_setup(struct futhark_context *ctx) {
                                   ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
   if (e != ACL_SUCCESS || cores <= 0) {
     set_error(ctx, msgprintf("Could not query Vector core count for device %d (%s).\n",
-                             (int)ctx->dev_id,
-                             aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "AscendCL error"));
+                             (int)ctx->dev_id, ascend_recent_error()));
     return 1;
   }
   e = aclrtGetDeviceInfo((uint32_t)ctx->dev_id,
@@ -466,16 +463,14 @@ static int ascend_device_setup(struct futhark_context *ctx) {
   aclError ce = aclrtCreateContext(&ctx->ascend_ctx, ctx->dev_id);
   if (ce != ACL_SUCCESS) {
     set_error(ctx, msgprintf("aclrtCreateContext failed with error code %d (%s).\n",
-                             (int)ce,
-                             aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "AscendCL error"));
+                             (int)ce, ascend_recent_error()));
     return 1;
   }
   ASCEND_SUCCEED_FATAL(ascend_set_context(ctx));
   aclError se = aclrtCreateStream(&ctx->stream);
   if (se != ACL_SUCCESS) {
     set_error(ctx, msgprintf("aclrtCreateStream failed with error code %d (%s).\n",
-                             (int)se,
-                             aclGetRecentErrMsg() ? aclGetRecentErrMsg() : "AscendCL error"));
+                             (int)se, ascend_recent_error()));
     return 1;
   }
 
@@ -554,29 +549,23 @@ int backend_context_setup(struct futhark_context *ctx) {
 }
 
 void backend_context_teardown(struct futhark_context *ctx) {
-  if (ctx->stream != NULL) {
-    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+  if (ctx->ascend_ctx != NULL && ascend_set_context(ctx) == ACL_SUCCESS) {
+    if (ctx->stream != NULL) {
       (void)aclrtSynchronizeStream(ctx->stream);
     }
-  }
-  if (ctx->failure_flag_dev != NULL) {
-    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+    if (ctx->failure_flag_dev != NULL) {
       (void)aclrtFree(ctx->failure_flag_dev);
     }
-    ctx->failure_flag_dev = NULL;
-  }
-  if (ctx->failure_args_dev != NULL) {
-    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+    if (ctx->failure_args_dev != NULL) {
       (void)aclrtFree(ctx->failure_args_dev);
     }
-    ctx->failure_args_dev = NULL;
-  }
-  if (ctx->stream != NULL) {
-    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+    if (ctx->stream != NULL) {
       (void)aclrtDestroyStream(ctx->stream);
     }
-    ctx->stream = NULL;
   }
+  ctx->failure_flag_dev = NULL;
+  ctx->failure_args_dev = NULL;
+  ctx->stream = NULL;
   if (ctx->ascend_ctx != NULL) {
     (void)aclrtSetCurrentContext(ctx->ascend_ctx);
     (void)aclrtDestroyContext(ctx->ascend_ctx);

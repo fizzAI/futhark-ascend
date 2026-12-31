@@ -338,49 +338,28 @@ FUTHARK_VMATH_UNARY(futhark_vtrunc, Trunc)
 FUTHARK_VMATH_UNARY(futhark_verf, Erf)
 FUTHARK_VMATH_UNARY(futhark_verfc, Erfc)
 FUTHARK_VMATH_UNARY(futhark_vlgamma, Lgamma)
-FUTHARK_VMATH_UNARY(futhark_vsign, Sign)
 FUTHARK_VMATH_BINARY(futhark_vpow, Power)
 FUTHARK_VMATH_BINARY(futhark_vfmod, Fmod)
 
 __aicore__ inline float futhark_sqrt32(float x) { return sqrt(x); }
 __aicore__ inline float futhark_rsqrt32(float x) { return 1.0f / sqrt(x); }
 
-__aicore__ inline float futhark_sin32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vsin(a, b, x);
+#define FUTHARK_VMATH_UNARY32(NAME) \
+__aicore__ inline float futhark_##NAME##32(LocalTensor<float> a, LocalTensor<float> b, float x) { \
+  return futhark_v##NAME(a, b, x); \
 }
-__aicore__ inline float futhark_cos32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vcos(a, b, x);
-}
-__aicore__ inline float futhark_tan32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vtan(a, b, x);
-}
-__aicore__ inline float futhark_sinh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vsinh(a, b, x);
-}
-__aicore__ inline float futhark_cosh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vcosh(a, b, x);
-}
-__aicore__ inline float futhark_tanh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vtanh(a, b, x);
-}
-__aicore__ inline float futhark_asin32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vasin(a, b, x);
-}
-__aicore__ inline float futhark_acos32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vacos(a, b, x);
-}
-__aicore__ inline float futhark_atan32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vatan(a, b, x);
-}
-__aicore__ inline float futhark_asinh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vasinh(a, b, x);
-}
-__aicore__ inline float futhark_acosh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vacosh(a, b, x);
-}
-__aicore__ inline float futhark_atanh32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vatanh(a, b, x);
-}
+FUTHARK_VMATH_UNARY32(sin)
+FUTHARK_VMATH_UNARY32(cos)
+FUTHARK_VMATH_UNARY32(tan)
+FUTHARK_VMATH_UNARY32(sinh)
+FUTHARK_VMATH_UNARY32(cosh)
+FUTHARK_VMATH_UNARY32(tanh)
+FUTHARK_VMATH_UNARY32(asin)
+FUTHARK_VMATH_UNARY32(acos)
+FUTHARK_VMATH_UNARY32(atan)
+FUTHARK_VMATH_UNARY32(asinh)
+FUTHARK_VMATH_UNARY32(acosh)
+FUTHARK_VMATH_UNARY32(atanh)
 __aicore__ inline float futhark_exp32(LocalTensor<float> a, LocalTensor<float> b, float x) {
   if (futhark_isnan32(x)) return x;
   return futhark_vexp(a, b, x);
@@ -433,15 +412,9 @@ __aicore__ inline float futhark_trunc32(LocalTensor<float> a, LocalTensor<float>
   if (futhark_isnan32(x) || futhark_isinf32(x)) return x;
   return futhark_vtrunc(a, b, x);
 }
-__aicore__ inline float futhark_erf32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_verf(a, b, x);
-}
-__aicore__ inline float futhark_erfc32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_verfc(a, b, x);
-}
-__aicore__ inline float futhark_lgamma32(LocalTensor<float> a, LocalTensor<float> b, float x) {
-  return futhark_vlgamma(a, b, x);
-}
+FUTHARK_VMATH_UNARY32(erf)
+FUTHARK_VMATH_UNARY32(erfc)
+FUTHARK_VMATH_UNARY32(lgamma)
 __aicore__ inline float futhark_sign32(LocalTensor<float> a, LocalTensor<float> b, float x) {
   if (futhark_isnan32(x)) return x;
   if (x > 0.0f) return 1.0f;
@@ -484,25 +457,6 @@ __aicore__ inline float futhark_fmodf32(LocalTensor<float> a, LocalTensor<float>
   if (r == 0.0f) return futhark_copysign32(0.0f, y);
   if ((r < 0.0f) != (y < 0.0f)) r += y;
   return r;
-}
-__aicore__ inline float futhark_powf(float x, float y) {
-  /* Replaced by futhark_vpow via scalarBinOp; retained as a pure fallback. */
-  return x + y;
-}
-__aicore__ inline float futhark_fmodf(float x, float y) {
-  /* Pure fallback used only when no vector math context is available. */
-  if (y == 0.0f || futhark_isnan32(x) || futhark_isnan32(y) || futhark_isinf32(x)) return futhark_nan32();
-  if (futhark_isinf32(y)) return x;
-  float ax = futhark_fabs32(x), ay = futhark_fabs32(y);
-  if (ax < ay) return x;
-  int32_t e = (int32_t)((futhark_fbits32(ax) >> 23) & 0xFF) - (int32_t)((futhark_fbits32(ay) >> 23) & 0xFF);
-  float r = ax;
-  for (int32_t i = e; i >= 0; i--) {
-    float p = ay;
-    for (int32_t j = 0; j < i; j++) p *= 2.0f;
-    if (r >= p) r -= p;
-  }
-  return futhark_signbit32(x) ? -r : r;
 }
 __aicore__ inline float futhark_cbrt32(LocalTensor<float> a, LocalTensor<float> b, LocalTensor<float> c, float x) {
   if (futhark_isnan32(x)) return x;
@@ -592,13 +546,11 @@ __aicore__ inline float futhark_nextafter32(float x, float y) {
   if (futhark_isnan32(x) || futhark_isnan32(y)) return x + y;
   if (x == y) return y;
   uint32_t bx = futhark_fbits32(x);
-  uint32_t by = futhark_fbits32(y);
   if (x == 0.0f) {
     return y > 0.0f ? futhark_frombits32(1u) : futhark_frombits32(0x80000001u);
   }
   bool up = x > 0.0f ? (y > x) : (y < x);
   uint32_t res = up ? bx + 1u : bx - 1u;
-  (void)by;
   return futhark_frombits32(res);
 }
 __aicore__ inline float futhark_ldexp32(float x, int32_t e) {
@@ -615,4 +567,5 @@ __aicore__ inline float futhark_lerp32(float v0, float v1, float t) {
 }
 #undef FUTHARK_VMATH_UNARY
 #undef FUTHARK_VMATH_BINARY
+#undef FUTHARK_VMATH_UNARY32
 #endif
