@@ -19,7 +19,6 @@ import Futhark.IR.GPUMem
 import Futhark.MonadFreshNames
 import Futhark.Util (nubOrd)
 import Futhark.Util.IntegralExp (ceilDiv)
-import Language.Futhark.Core (locText, prettyStacktrace)
 import Prelude hiding (quot, rem)
 
 -- | Compile a GPUMem program to host code with Ascend kernel
@@ -242,9 +241,6 @@ compileSegMap pat lvl space _kbody
         "The Ascend backend initially supports only thread-level maps."
   | otherwise = compile
   where
-    threadLevel (SegThread _ _) = True
-    threadLevel _ = False
-
     compile = do
       let flat = segFlat space
           dims = map snd (unSegSpace space)
@@ -306,7 +302,7 @@ compileSegRed pat lvl space reds kbody
       compilerLimitationS "The Ascend backend encountered an empty reduction space."
   | any nonPrimOp reds || any ((> 0) . shapeRank . segBinOpShape) reds =
       compileSegRedArray pat space reds kbody
-  | otherwise = emitBatchKernel "segred" $ \flat -> do
+  | otherwise = emitBatchKernel "segred" $ \_ -> do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
       op_accs <- forM reds $ \op ->
@@ -427,7 +423,7 @@ compileSegScan pat lvl space scans kbody post_op
       compilerLimitationS "The Ascend backend encountered an empty scan space."
   | any nonPrimOp scans || any ((> 0) . shapeRank . segBinOpShape) scans =
       compileSegScanArray pat space scans kbody post_op
-  | otherwise = emitBatchKernel "segscan" $ \flat -> do
+  | otherwise = emitBatchKernel "segscan" $ \_ -> do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
       op_accs <- forM scans $ \op ->
@@ -570,12 +566,12 @@ compileSegHist ::
   [HistOp GPUMem] ->
   KernelBody GPUMem ->
   ImpM GPUMem () Ascend.HostOp ()
-compileSegHist pat lvl space ops kbody
+compileSegHist _pat lvl space ops kbody
   | not (threadLevel lvl) =
       compilerLimitationS "The Ascend backend supports only thread-level histograms."
   | null (unSegSpace space) =
       compilerLimitationS "The Ascend backend encountered an empty histogram space."
-  | otherwise = emitBatchKernel "seghist" $ \flat -> do
+  | otherwise = emitBatchKernel "seghist" $ \_ -> do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
       let dims = unSegSpace space
@@ -595,7 +591,6 @@ compileSegHist pat lvl space ops kbody
                 bucket_is = map Imp.pe64 bucket_res
                 bucket_dims = map Imp.pe64 (shapeDims (histShape hop))
                 op_shape = histOpShape hop
-                op_dims = map Imp.pe64 (shapeDims op_shape)
                 dest_is = segment_is ++ bucket_is
             let update = sLoopNest op_shape $ \op_is -> do
                   let full_is = dest_is ++ op_is
