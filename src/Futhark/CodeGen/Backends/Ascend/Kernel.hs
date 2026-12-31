@@ -13,7 +13,7 @@ where
 import Control.Exception (SomeException, evaluate, fromException, throwIO, try)
 import Control.Monad
 import Control.Monad.State.Strict
-import Data.List (intercalate, isSuffixOf)
+import Data.List (intercalate, isSuffixOf, stripPrefix)
 import Data.Map.Strict qualified as M
 import Data.Set qualified as S
 import Data.Text qualified as T
@@ -1256,6 +1256,8 @@ renderScalarCode deviceFuns kernel mret depth = go
             Nothing ->
               compilerLimitationS
                 "Ascend scalar kernel does not yet support dynamically sized kernel-local arrays."
+      | space == Space "device" =
+          pure ["  GM_ADDR " ++ localIdent v ++ " = 0;"]
       | otherwise =
           compilerLimitationS $
             "Ascend scalar kernel has unsupported kernel-local memory space "
@@ -1676,6 +1678,13 @@ scalarCall deviceFuns kernel fname args =
       (_, [x]) -> case lookup name unaryF32 of
         Just api -> Just (ucall api x)
         Nothing -> Nothing
+      (n, [c, x, y])
+        | Just ty <- stripPrefix "cond_" n ->
+            Just $ case ty of
+              "f16" ->
+                "futhark_f2h((" ++ c ++ ") ? futhark_h2f(" ++ x
+                  ++ ") : futhark_h2f(" ++ y ++ "))"
+              _ -> "((" ++ c ++ ") ? (" ++ x ++ ") : (" ++ y ++ "))"
       _ -> Nothing
     bpair api x y = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ", " ++ y ++ ")"
     mkF16 name as = case (name, as) of
