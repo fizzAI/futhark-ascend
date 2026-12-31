@@ -43,19 +43,29 @@ that the selected SoC is an Atlas A2/A3 ``Ascend910`` device.
 Supported subset
 ================
 
-The initial experimental release supports top-level, one-dimensional
-``SegMap`` operations over ``f32`` arrays with contiguous unit-stride
-loads and stores, uniform scalar arguments, ``f32`` addition,
-subtraction, and multiplication, and scalar broadcast.  Maps with
-multiple arithmetic operations are fused into a single generated vector
-kernel and intermediates remain in Unified Buffer (UB); no intermediate
-array is written to global memory.
+The backend supports the core Futhark language: multidimensional
+maps, reductions, scans, segmented operations, histograms and
+accumulator updates (including vector-shaped operators), ``Iota`` and
+``Replicate``, array updates, slices, transposes, array literals,
+conditionals, loops, assertions and runtime bounds checks.  Primitive
+types include signed and unsigned integers, booleans, ``f16`` and
+``f32``, together with the usual arithmetic, comparisons, conversions,
+and math intrinsics.  Device-to-device and host-device copies support
+general strided layouts up to rank eight.  ``noinline`` device helper
+functions are supported.
 
-Other operations, including multidimensional maps, reductions, scans,
-histograms, ``Iota``/``Replicate``, assertions, control flow, and
-``f64``/``f16`` arithmetic, are rejected with a compiler limitation
-diagnostic rather than running on the host.  Device copies with
-non-contiguous layouts are also rejected.
+Simple elementwise ``f32`` maps are compiled into fused vector kernels
+that operate on tiles in Unified Buffer (UB); other operations use a
+sequential scalar fallback that executes correctness-oriented code on
+one Vector core.  In either case, generated programs preserve the
+existing Futhark C API, executable interface, and server protocol.
+
+Known limitations are rejected with explicit compiler-limitation
+diagnostics.  Double precision (``f64``) is not supported inside
+device kernels.  Dynamically sized kernel-local arrays, non-identity
+post-operators for vector-shaped scans, copies with rank above eight,
+device-side bookkeeping buffers, and host operations such as
+``GPUBody`` are not yet implemented.
 
 OPTIONS
 =======
