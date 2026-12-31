@@ -283,11 +283,11 @@ static int ascend_memcpy_d2d(struct futhark_context *ctx,
   return FUTHARK_SUCCESS;
 }
 
-static int ascend_memcpy_h2d(struct futhark_context *ctx,
-                             const char *provenance,
-                             void *dst, int64_t dst_off,
-                             const unsigned char *src, int64_t src_off,
-                             int64_t nbytes) {
+static int ascend_memcpy_host(struct futhark_context *ctx,
+                              const char *provenance,
+                              void *dst, int64_t dst_off,
+                              const void *src, int64_t src_off,
+                              int64_t nbytes, aclrtMemcpyKind kind) {
   (void)provenance;
   if (nbytes <= 0) {
     return FUTHARK_SUCCESS;
@@ -295,10 +295,19 @@ static int ascend_memcpy_h2d(struct futhark_context *ctx,
   ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
   ASCEND_SUCCEED_OR_RETURN(
       aclrtMemcpyAsync((unsigned char *)dst + dst_off, (size_t)nbytes,
-                       src + src_off, (size_t)nbytes,
-                       ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream));
+                       (const unsigned char *)src + src_off, (size_t)nbytes,
+                       kind, ctx->stream));
   ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
   return FUTHARK_SUCCESS;
+}
+
+static int ascend_memcpy_h2d(struct futhark_context *ctx,
+                             const char *provenance,
+                             void *dst, int64_t dst_off,
+                             const unsigned char *src, int64_t src_off,
+                             int64_t nbytes) {
+  return ascend_memcpy_host(ctx, provenance, dst, dst_off, src, src_off,
+                            nbytes, ACL_MEMCPY_HOST_TO_DEVICE);
 }
 
 static int ascend_memcpy_d2h(struct futhark_context *ctx,
@@ -306,17 +315,8 @@ static int ascend_memcpy_d2h(struct futhark_context *ctx,
                              unsigned char *dst, int64_t dst_off,
                              void *src, int64_t src_off,
                              int64_t nbytes) {
-  (void)provenance;
-  if (nbytes <= 0) {
-    return FUTHARK_SUCCESS;
-  }
-  ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
-  ASCEND_SUCCEED_OR_RETURN(
-      aclrtMemcpyAsync(dst + dst_off, (size_t)nbytes,
-                       (const unsigned char *)src + src_off, (size_t)nbytes,
-                       ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream));
-  ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
-  return FUTHARK_SUCCESS;
+  return ascend_memcpy_host(ctx, provenance, dst, dst_off, src, src_off,
+                            nbytes, ACL_MEMCPY_DEVICE_TO_HOST);
 }
 
 static int ascend_copy_lmad_host(struct futhark_context *ctx,
