@@ -481,55 +481,93 @@ compileSegScanArray ::
   KernelBody GPUMem ->
   SegPostOp GPUMem ->
   ImpM GPUMem () Ascend.HostOp ()
-compileSegScanArray pat space scans kbody post_op
-  | not (isIdentityPostOp post_op) =
-      compilerLimitationS
-        "The Ascend backend does not yet support non-identity post-operators on vector scans."
-  | otherwise = emitBatchKernel "segscan" $ \_ -> do
-      dScope Nothing (scopeOfSegSpace space)
-      emit $ Imp.SetScalar (segFlat space) zeroI64
-      forM_ scans $ \op ->
-        dLParams (lambdaParams (segBinOpLambda op))
-      let dims = unSegSpace space
-          outer_dims = init dims
-          (inner_idx, inner_bound) = last dims
-          nscanres = segBinOpResults scans
-          dest_pes = patElems pat
-          scan_dest_pes = take nscanres dest_pes
-          map_dest_pes = drop nscanres dest_pes
-          dest_chunks = segBinOpChunks scans scan_dest_pes
-          full_is = map (Imp.le64 . fst) dims
-      withLoops outer_dims $ do
-        forM_ scans $ \op -> do
-          let lam = segBinOpLambda op
-              ncomp = length (segBinOpNeutral op)
-              x_params = take ncomp (lambdaParams lam)
-          forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
-            copyDWIM (paramName p) [] ne []
-        withLoop inner_idx inner_bound $ do
-          compileStms mempty (bodyStms kbody) $ do
-            let all_res = map kernelResultSubExp (bodyResult kbody)
-                (scan_res, map_res) = splitAt nscanres all_res
-                res_chunks = segBinOpChunks scans scan_res
-            forM_ (zip map_dest_pes map_res) $ \(pe, se) ->
-              copyDWIMFix (patElemName pe) full_is se []
-            forM_ (zip scans res_chunks) $ \(op, res_se) -> do
-              let lam = segBinOpLambda op
-                  params = lambdaParams lam
-                  ncomp = length (lambdaReturnType lam)
-                  x_params = take ncomp params
-                  y_params = drop ncomp params
-              forM_ (zip y_params res_se) $ \(p, se) ->
-                copyDWIM (paramName p) [] se []
-              compileStms mempty (bodyStms (lambdaBody lam)) $
-                forM_ (zip x_params (bodyResult (lambdaBody lam))) $
-                  \(p, SubExpRes _ se) ->
-                    copyDWIM (paramName p) [] se []
-            forM_ (zip scans dest_chunks) $ \(op, pes) -> do
-              let lam = segBinOpLambda op
-                  x_params = take (length pes) (lambdaParams lam)
-              forM_ (zip pes x_params) $ \(pe, p) ->
-                copyDWIMFix (patElemName pe) full_is (Var (paramName p)) []
+compileSegScanArray pat space scans kbody post_op =
+  emitBatchKernel "segscan" $ \_ -> do
+    dScope Nothing (scopeOfSegSpace space)
+    emit $ Imp.SetScalar (segFlat space) zeroI64
+    forM_ scans $ \op ->
+      dLParams (lambdaParams (segBinOpLambda op))
+    let dims = unSegSpace space
+        outer_dims = init dims
+        (inner_idx, inner_bound) = last dims
+        nscanres = segBinOpResults scans
+        identity_post = isIdentityPostOp post_op
+        dest_pes = patElems pat
+        scan_dest_pes = take nscanres dest_pes
+        map_dest_pes = drop nscanres dest_pes
+        full_is = map (Imp.le64 . fst) dims
+        scan_acc_vars =
+          concatMap
+            ( \op ->
+                let lam = segBinOpLambda op
+                 in take
+                      (length (lambdaReturnType lam))
+                      (lambdaParams lam)
+            )
+            scans
+    withLoops outer_dims $ do
+      forM_ scans $ \op -> do
+        let lam = segBinOpLambda op
+            ncomp = length (lambdaReturnType lam)
+            x_params = take ncomp (lambdaParams lam)
+        forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
+          copyDWIM (paramName p) [] ne []
+      withLoop inner_idx inner_bound $ do
+        compileStms mempty (bodyStms kbody) $ do
+          let all_res = map kernelResultSubExp (bodyResult kbody)
+              (scan_res, map_res) = splitAt nscanres all_res
+              res_chunks = segBinOpChunks scans scan_res
+          forM_ (zip scans res_chunks) $ \(op, res_se) -> do
+            let lam = segBinOpLambda op
+                params = lambdaParams lam
+                ncomp = length (lambdaReturnType lam)
+                x_params = take ncomp params
+                y_params = drop ncomp params
+            forM_ (zip y_params res_se) $ \(p, se) ->
+              copyDWIM (paramName p) [] se []
+            compileStms mempty (bodyStms (lambdaBody lam)) $
+              forM_ (zip x_params (bodyResult (lambdaBody lam))) $
+                \(p, SubExpRes _ se) ->
+                  copyDWIM (paramName p) [] se []
+          if identity_post
+            then do
+              let dest_chunks = segBinOpChunks scans scan_dest_pes
+              forM_ (zip scans dest_chunks) $ \(op, pes) -> do
+                let lam = segBinOpLambda op
+                    x_params = take (length pes) (lambdaParams lam)
+                forM_ (zip pes x_params) $ \(pe, p) ->
+                  copyDWIMFix (patElemName pe) full_is (Var (paramName p)) []
+              forM_ (zip map_dest_pes map_res) $ \(pe, se) ->
+                copyDWIMFix (patElemName pe) full_is se []
+            else
+              applyPostOpArray
+                post_op
+                (map paramName scan_acc_vars)
+                map_res
+                full_is
+                dest_pes
+
+applyPostOpArray ::
+  SegPostOp GPUMem ->
+  [VName] ->
+  [SubExp] ->
+  [Imp.TExp Int64] ->
+  [PatElem LetDecMem] ->
+  ImpM GPUMem () Ascend.KernelOp ()
+applyPostOpArray post_op acc_vars map_res is dest_pes = do
+  let lam = segPostOpLambda post_op
+      params = lambdaParams lam
+      nacc = length acc_vars
+      acc_params = take nacc params
+      map_params = drop nacc params
+  dLParams params
+  forM_ (zip acc_params acc_vars) $ \(p, acc) ->
+    copyDWIM (paramName p) [] (Var acc) []
+  forM_ (zip map_params map_res) $ \(p, se) ->
+    copyDWIM (paramName p) [] se []
+  compileStms mempty (bodyStms (lambdaBody lam)) $
+    forM_ (zip dest_pes (bodyResult (lambdaBody lam))) $ \(pe, SubExpRes _ se) ->
+      copyDWIMFix (patElemName pe) is se []
 
 applyPostOp ::
   SegPostOp GPUMem ->
