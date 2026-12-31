@@ -1586,6 +1586,7 @@ scalarCmpOp op x y = case op of
 scalarUnOp :: UnOp -> String -> String
 scalarUnOp op x = case op of
   Neg Bool -> "(!" ++ x ++ ")"
+  Neg Unit -> "((uint8_t)0)"
   Neg (IntType it) ->
     "(" ++ cType (IntType it) ++ ")((0 - (" ++ uType it ++ ")(" ++ x ++ ")))"
   Neg (FloatType Float16) -> "futhark_f2h(-futhark_h2f(" ++ x ++ "))"
@@ -1619,7 +1620,6 @@ scalarCall kernel fname args =
     scalarArg (MemArg _) = Nothing
     rawName = T.unpack (prettyText fname)
     ucall api x = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ")"
-    bcall api x y = api ++ "(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
     unaryF32 = [("sin32", "futhark_sin32"), ("cos32", "futhark_cos32"), ("tan32", "futhark_tan32"),
       ("sinh32", "futhark_sinh32"), ("cosh32", "futhark_cosh32"), ("tanh32", "futhark_tanh32"),
       ("asin32", "futhark_asin32"), ("acos32", "futhark_acos32"), ("atan32", "futhark_atan32"),
@@ -1771,18 +1771,27 @@ renderDeviceFunction deviceFuns base name fn =
               ++ "("
               ++ intercalate ", " params
               ++ ");"
-          lines =
+          math_setup =
+            [ "  TPipe futhark_math_pipe;",
+              "  TBuf<TPosition::VECCALC> futhark_math_tbuf;",
+              "  futhark_math_pipe.InitBuffer(futhark_math_tbuf, 1024);",
+              "  LocalTensor<float> futhark_math_a = futhark_math_tbuf.Get<float>();",
+              "  LocalTensor<float> futhark_math_b = futhark_math_a[8];",
+              "  LocalTensor<float> futhark_math_c = futhark_math_a[16];"
+            ]
+          def_lines =
             [ "__aicore__ inline void "
                 ++ deviceFunName name
                 ++ "("
                 ++ intercalate ", " params
                 ++ ") {"
             ]
+              ++ math_setup
               ++ decls
               ++ bodyLines
               ++ out_assigns
               ++ ["}"]
-       in (proto, lines, failures)
+       in (proto, def_lines, failures)
     Nothing ->
       compilerLimitationS
         "Ascend backend supports only scalar device function results."
