@@ -1193,7 +1193,7 @@ renderScalarCode kernel depth = go
       let it = primExpType bound
           iv = scalarName kernel i
       pure $
-        [ "  for ("
+        [ "  for (volatile "
             ++ cType it
             ++ " "
             ++ iv

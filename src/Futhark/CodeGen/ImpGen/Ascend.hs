@@ -83,14 +83,15 @@ expCompiler dest@(Pat [pe]) (BasicOp (Replicate shape se))
   | shapeRank shape == 0 = defCompileExp dest (BasicOp (Replicate shape se))
   | otherwise = do
       space <- lookupArraySpace $ patElemName pe
-      if space == Space "device"
-        then do
+      se_t <- subExpType se
+      case (space == Space "device", se_t) of
+        (True, Prim _) -> do
           dest_t <- lookupType $ patElemName pe
           let dims = arrayDims dest_t
           emitElementKernel "replicate" dims $ \flat -> do
             is' <- dIndexSpace' "rep_i" (map Imp.pe64 dims) (Imp.le64 flat)
             copyDWIMFix (patElemName pe) is' se []
-        else defCompileExp dest (BasicOp (Replicate shape se))
+        _ -> defCompileExp dest (BasicOp (Replicate shape se))
 expCompiler dest e = defCompileExp dest e
 
 emitElementKernel ::
@@ -284,14 +285,8 @@ compileResult ::
   KernelResult ->
   ImpM GPUMem () Ascend.KernelOp ()
 compileResult space pe (Returns _ _ what) = do
-  t <- subExpType what
-  case t of
-    Prim _ -> do
-      let is = map (Imp.le64 . fst) $ unSegSpace space
-      copyDWIMFix (patElemName pe) is what []
-    _ ->
-      compilerLimitationS
-        "The Ascend backend initially supports only scalar map results."
+  let is = map (Imp.le64 . fst) $ unSegSpace space
+  copyDWIMFix (patElemName pe) is what []
 compileResult _ _ _ =
   compilerLimitationS
     "The Ascend backend initially supports only simple map returns."
@@ -462,13 +457,11 @@ compileSegHist pat lvl space ops kbody
       compilerLimitationS "The Ascend backend supports only thread-level histograms."
   | null (unSegSpace space) =
       compilerLimitationS "The Ascend backend encountered an empty histogram space."
-  | any ((> 0) . shapeRank . histOpShape) ops =
-      compilerLimitationS "The Ascend backend does not yet support vector-shaped histogram operators."
   | otherwise = emitBatchKernel "seghist" $ \flat -> do
       dScope Nothing (scopeOfSegSpace space)
       let dims = unSegSpace space
-          segment_is = map (Imp.le64 . fst) (init dims)
-          full_is = map (Imp.le64 . fst) dims
+          segment_dims = init dims
+          segment_is = map (Imp.le64 . fst) segment_dims
       withLoops dims $ do
         compileStms mempty (bodyStms kbody) $ do
           let res = map kernelResultSubExp (bodyResult kbody)
@@ -476,32 +469,40 @@ compileSegHist pat lvl space ops kbody
           forM_ (zip ops split) $ \(hop, (bucket_res, val_res)) -> do
             let lam = histOp hop
                 params = lambdaParams lam
-                nes = histNeutral hop
                 dests = histDest hop
                 ncomp = length dests
                 x_params = take ncomp params
                 y_params = drop ncomp params
                 bucket_is = map Imp.pe64 bucket_res
+                bucket_dims = map Imp.pe64 (shapeDims (histShape hop))
+                op_shape = histOpShape hop
+                op_dims = map Imp.pe64 (shapeDims op_shape)
                 dest_is = segment_is ++ bucket_is
-            cur_vars <- forM (zip dests (lambdaReturnType lam)) $ \(dest, ty) ->
-              case ty of
-                Prim pt -> do
-                  v <- dPrimS "hist_cur" pt
-                  copyDWIM v [] (Var dest) (map DimFix dest_is)
-                  pure (v, pt)
-                _ ->
-                  compilerLimitationS "The Ascend backend supports only primitive histogram values."
-            out_vars <- forM cur_vars $ \(_, pt) -> dPrimS "hist_out" pt
-            dLParams params
-            forM_ (zip x_params cur_vars) $ \(p, (cur, _)) ->
-              copyDWIM (paramName p) [] (Var cur) []
-            forM_ (zip y_params val_res) $ \(p, se) ->
-              copyDWIM (paramName p) [] se []
-            compileStms mempty (bodyStms (lambdaBody lam)) $
-              forM_ (zip out_vars (bodyResult (lambdaBody lam))) $ \(v, SubExpRes _ se) ->
-                copyDWIM v [] se []
-            forM_ (zip dests out_vars) $ \(dest, v) ->
-              copyDWIMFix dest dest_is (Var v) []
+            let update = sLoopNest op_shape $ \op_is -> do
+                  let full_is = dest_is ++ op_is
+                  cur_vars <- forM (zip dests (lambdaReturnType lam)) $ \(dest, ty) ->
+                    case ty of
+                      Prim pt -> do
+                        v <- dPrimS "hist_cur" pt
+                        copyDWIM v [] (Var dest) (map DimFix full_is)
+                        pure (v, pt)
+                      _ ->
+                        compilerLimitationS
+                          "The Ascend backend supports only primitive histogram values."
+                  out_vars <- forM cur_vars $ \(_, pt) -> dPrimS "hist_out" pt
+                  dLParams params
+                  forM_ (zip x_params cur_vars) $ \(p, (cur, _)) ->
+                    copyDWIM (paramName p) [] (Var cur) []
+                  forM_ (zip y_params val_res) $ \(p, se) ->
+                    copyDWIM (paramName p) [] se (map DimFix op_is)
+                  compileStms mempty (bodyStms (lambdaBody lam)) $
+                    forM_ (zip out_vars (bodyResult (lambdaBody lam))) $ \(v, SubExpRes _ se) ->
+                      copyDWIM v [] se []
+                  forM_ (zip dests out_vars) $ \(dest, v) ->
+                    copyDWIMFix dest full_is (Var v) []
+            case bucket_dims of
+              [] -> update
+              _ -> sWhen (inBounds (Slice (map DimFix bucket_is)) bucket_dims) update
       pure ()
 
 collectKernelFailures :: Imp.Code Ascend.KernelOp -> [Ascend.KernelFailure]
