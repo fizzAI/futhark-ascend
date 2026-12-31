@@ -1523,7 +1523,9 @@ scalarBinOp op x y = case op of
   FPow Float16 -> "futhark_f2h(futhark_pow32(futhark_math_a, futhark_math_b, futhark_math_c, futhark_h2f(" ++ x ++ "), futhark_h2f(" ++ y ++ ")))"
   FPow _ -> "futhark_pow32(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
   SPow _ -> "futhark_spow(" ++ x ++ ", " ++ y ++ ")"
-  UPow _ -> "futhark_spow(" ++ x ++ ", " ++ y ++ ")"
+  UPow it ->
+    "((" ++ cType (IntType it) ++ ")futhark_upow((" ++ uType it ++ ")("
+      ++ x ++ "), (" ++ uType it ++ ")(" ++ y ++ ")))"
   And _ -> "(" ++ x ++ " & " ++ y ++ ")"
   Or _ -> "(" ++ x ++ " | " ++ y ++ ")"
   Xor _ -> "(" ++ x ++ " ^ " ++ y ++ ")"

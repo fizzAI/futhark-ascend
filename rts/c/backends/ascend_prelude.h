@@ -49,6 +49,16 @@ __aicore__ inline T futhark_spow(T x, T y) {
   }
   return r;
 }
+template <typename T>
+__aicore__ inline T futhark_upow(T x, T y) {
+  T r = 1;
+  T b = x;
+  for (T e = y; e != 0; e >>= 1) {
+    if ((e & 1) != 0) r *= b;
+    b *= b;
+  }
+  return r;
+}
 
 union futhark_f32bits {
   float f;
@@ -193,7 +203,7 @@ __aicore__ inline int64_t futhark_fptoui64(float x) {
   if (futhark_isnan32(x) || x < 0.0f) return 0;
   if (x >= 18446744073709551616.0f) return (int64_t)0xFFFFFFFFFFFFFFFFULL;
   if (x < 9223372036854775808.0f) return (int64_t)futhark_fptosi64(x);
-  int32_t lo = futhark_fptosi64(x - 9223372036854775808.0f);
+  int64_t lo = futhark_fptosi64(x - 9223372036854775808.0f);
   return (int64_t)((uint64_t)(int64_t)lo + 0x8000000000000000ULL);
 }
 __aicore__ inline int32_t futhark_fptoui16(float x) {
