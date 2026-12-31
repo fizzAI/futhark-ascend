@@ -417,6 +417,15 @@ static int ascend_device_setup(struct futhark_context *ctx) {
   ctx->dev_id = cfg->preferred_device_num;
   ASCEND_SUCCEED_FATAL(aclrtSetDevice(ctx->dev_id));
 
+  int64_t arch = 0;
+  aclError ae = aclrtGetDeviceInfo((uint32_t)ctx->dev_id,
+                                   ACL_DEV_ATTR_NPU_ARCH, &arch);
+  if (ae == ACL_SUCCESS && arch != 2201) {
+    set_error(ctx, msgprintf("Unsupported Ascend NPU architecture %lld on device %d (%s); this backend targets dav-2201 (Atlas A2/A3).\n",
+                             (long long)arch, (int)ctx->dev_id, soc));
+    return 1;
+  }
+
   int64_t cores = 0, ub = 0;
   aclError e = aclrtGetDeviceInfo((uint32_t)ctx->dev_id,
                                   ACL_DEV_ATTR_VECTOR_CORE_NUM, &cores);
@@ -545,6 +554,11 @@ int backend_context_setup(struct futhark_context *ctx) {
 }
 
 void backend_context_teardown(struct futhark_context *ctx) {
+  if (ctx->stream != NULL) {
+    if (ascend_set_context(ctx) == ACL_SUCCESS) {
+      (void)aclrtSynchronizeStream(ctx->stream);
+    }
+  }
   if (ctx->failure_flag_dev != NULL) {
     if (ascend_set_context(ctx) == ACL_SUCCESS) {
       (void)aclrtFree(ctx->failure_flag_dev);
@@ -559,7 +573,6 @@ void backend_context_teardown(struct futhark_context *ctx) {
   }
   if (ctx->stream != NULL) {
     if (ascend_set_context(ctx) == ACL_SUCCESS) {
-      (void)aclrtSynchronizeStream(ctx->stream);
       (void)aclrtDestroyStream(ctx->stream);
     }
     ctx->stream = NULL;

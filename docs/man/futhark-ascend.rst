@@ -62,10 +62,9 @@ existing Futhark C API, executable interface, and server protocol.
 
 Known limitations are rejected with explicit compiler-limitation
 diagnostics.  Double precision (``f64``) is not supported inside
-device kernels.  Dynamically sized kernel-local arrays, non-identity
-post-operators for vector-shaped scans, copies with rank above eight,
-device-side bookkeeping buffers, and host operations such as
-``GPUBody`` are not yet implemented.
+device kernels.  Dynamically sized kernel-local arrays, copies with
+rank above eight, device-side bookkeeping buffers, and host operations
+such as ``GPUBody`` are not yet implemented.
 
 OPTIONS
 =======

@@ -73,13 +73,7 @@ compileKernel deviceFuns kernel =
       Nothing -> compileScalarKernel deviceFuns kernel
 
 checkKernelTypes :: Ascend.Kernel -> ()
-checkKernelTypes kernel =
-  foldr (\pt rest -> checkPT pt `seq` rest) () (kernelTypes kernel)
-  where
-    checkPT (FloatType Float64) =
-      compilerLimitationS
-        "The Ascend backend does not support f64 inside device kernels."
-    checkPT _ = ()
+checkKernelTypes kernel = checkPrimTypes (kernelTypes kernel)
 
 kernelTypes :: Ascend.Kernel -> [PrimType]
 kernelTypes kernel =
@@ -87,34 +81,35 @@ kernelTypes kernel =
     | Ascend.ScalarKArg _ pt <- Ascend.kernelArgs kernel
   ]
     ++ codeTypes (Ascend.kernelBody kernel)
+
+codeTypes :: Code op -> [PrimType]
+codeTypes = go
   where
-    codeTypes = go
-      where
-        go Skip = []
-        go (Meta _) = []
-        go (x :>>: y) = go x ++ go y
-        go (DeclareScalar _ _ pt) = [pt]
-        go (SetScalar _ e) = expTypes e
-        go (Read _ _ _ pt _ _) = [pt]
-        go (Write _ _ pt _ _ e) = pt : expTypes e
-        go (For _ bound body) = expTypes bound ++ go body
-        go (While cond body) = expTypes (untyped cond) ++ go body
-        go (If cond t f) = expTypes (untyped cond) ++ go t ++ go f
-        go (SetMem {}) = []
-        go (DeclareMem _ (ScalarSpace _ pt)) = [pt]
-        go (DeclareMem _ _) = []
-        go (Allocate _ _ (ScalarSpace _ pt)) = [pt]
-        go (Allocate _ _ _) = []
-        go (Free {}) = []
-        go (Copy t _ _ _ _ _) = t : []
-        go (Assert cond msg _) = expTypes cond ++ errorTypes msg
-        go (OnFailure body handler) = go body ++ go handler
-        go (DebugPrint _ me) = maybe [] expTypes me
-        go (TracePrint msg) = errorTypes msg
-        go (Call _ _ as) = concatMap argTypes as
-        go (DeclareArray _ pt _) = [pt]
-        go (GetUserParam {}) = []
-        go (Op _) = []
+    go Skip = []
+    go (Meta _) = []
+    go (x :>>: y) = go x ++ go y
+    go (DeclareScalar _ _ pt) = [pt]
+    go (SetScalar _ e) = expTypes e
+    go (Read _ _ _ pt _ _) = [pt]
+    go (Write _ _ pt _ _ e) = pt : expTypes e
+    go (For _ bound body) = expTypes bound ++ go body
+    go (While cond body) = expTypes (untyped cond) ++ go body
+    go (If cond t f) = expTypes (untyped cond) ++ go t ++ go f
+    go (SetMem {}) = []
+    go (DeclareMem _ (ScalarSpace _ pt)) = [pt]
+    go (DeclareMem _ _) = []
+    go (Allocate _ _ (ScalarSpace _ pt)) = [pt]
+    go (Allocate _ _ _) = []
+    go (Free {}) = []
+    go (Copy t _ _ _ _ _) = [t]
+    go (Assert cond msg _) = expTypes cond ++ errorTypes msg
+    go (OnFailure body handler) = go body ++ go handler
+    go (DebugPrint _ me) = maybe [] expTypes me
+    go (TracePrint msg) = errorTypes msg
+    go (Call _ _ as) = concatMap argTypes as
+    go (DeclareArray _ pt _) = [pt]
+    go (GetUserParam {}) = []
+    go (Op _) = []
     argTypes (ExpArg e) = expTypes e
     argTypes (MemArg _) = []
     expTypes e =
@@ -135,6 +130,15 @@ kernelTypes kernel =
             ErrorVal pt e -> pt : expTypes e
         )
         parts
+
+checkPrimTypes :: [PrimType] -> ()
+checkPrimTypes =
+  foldr (\pt rest -> checkPT pt `seq` rest) ()
+  where
+    checkPT (FloatType Float64) =
+      compilerLimitationS
+        "The Ascend backend does not support f64 inside device kernels."
+    checkPT _ = ()
 
 tryVectorized :: Ascend.Kernel -> Maybe KernelPlan
 tryVectorized kernel = unsafePerformIO $ do
@@ -1712,7 +1716,16 @@ renderDeviceFunction ::
   Ascend.FunctionT Ascend.HostOp ->
   (String, [String], [(Int, Ascend.KernelFailure)])
 renderDeviceFunction deviceFuns base name fn =
-  case functionOutputs of
+  checkPrimTypes
+    ( [ pt
+        | Ascend.ScalarParam _ pt <- Ascend.functionInput fn
+      ]
+        ++ [ pt
+             | Ascend.ScalarParam _ pt <- Ascend.functionOutput fn
+           ]
+        ++ codeTypes (Ascend.functionBody fn)
+    )
+    `seq` case functionOutputs of
     Just outs ->
       let inputs = Ascend.functionInput fn
           kargs = map paramToKArg inputs
