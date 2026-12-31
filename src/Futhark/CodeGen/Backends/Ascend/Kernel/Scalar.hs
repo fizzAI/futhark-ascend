@@ -80,11 +80,12 @@ memName ctx v
 
 data ScalarState = ScalarState
   { ssNextFailure :: Int,
-    ssFailures :: [(Int, Ascend.KernelFailure)]
+    ssFailures :: [(Int, Ascend.KernelFailure)],
+    ssNextLabel :: Int
   }
 
 initialScalarState :: Int -> ScalarState
-initialScalarState base = ScalarState base []
+initialScalarState base = ScalarState base [] 0
 
 type ScalarM = State ScalarState
 
@@ -100,6 +101,12 @@ recordFailure msg (loc, locs) = do
         ssFailures = ssFailures s ++ [(idx, failure)]
       }
   pure idx
+
+freshLabel :: String -> ScalarM String
+freshLabel base = do
+  n <- gets ssNextLabel
+  modify $ \s -> s {ssNextLabel = n + 1}
+  pure $ base ++ "_" ++ show n
 
 renderScalarKernel ::
   S.Set Name ->
@@ -225,7 +232,25 @@ renderScalarCode deviceFuns ctx failAction = go
     go (Assert cond msg locs) = do
       idx <- recordFailure msg locs
       pure $ renderScalarAssert ctx failAction idx cond msg
-    go (OnFailure body _) = go body
+    go (OnFailure body handler) = do
+      label <- freshLabel "futhark_fail"
+      noLabel <- freshLabel "futhark_ok"
+      bodyLines <- renderScalarCode deviceFuns ctx ("goto " ++ label ++ ";") body
+      handlerLines <- renderScalarCode deviceFuns ctx failAction handler
+      pure $
+        ["  {", "    {"]
+          ++ map ("  " ++) bodyLines
+          ++ [ "    }",
+               "    goto " ++ noLabel ++ ";",
+               "  " ++ label ++ ":",
+               "    {"
+             ]
+          ++ map ("  " ++) handlerLines
+          ++ [ "    }",
+               "    " ++ failAction,
+               "  " ++ noLabel ++ ":;",
+               "  }"
+             ]
     go (DebugPrint _ _) = pure []
     go (TracePrint _) = pure []
     go (Call dests fname args)
