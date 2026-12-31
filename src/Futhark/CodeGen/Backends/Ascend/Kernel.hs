@@ -11,12 +11,13 @@ where
 import Control.Exception (SomeException, evaluate, fromException, throwIO, try)
 import Control.Monad
 import Control.Monad.State.Strict
-import Data.List (intercalate)
+import Data.List (intercalate, isSuffixOf)
 import Data.Map.Strict qualified as M
 import Data.Text qualified as T
 import Futhark.Analysis.PrimExp (PrimExp (..), primExpType)
 import Futhark.CodeGen.ImpCode
-  ( ArrayContents (..),
+  ( Arg (..),
+    ArrayContents (..),
     Code (..),
     Count (..),
     Elements,
@@ -31,6 +32,7 @@ import Futhark.CodeGen.ImpCode
     untyped,
   )
 import Futhark.CodeGen.ImpCode.Ascend qualified as Ascend
+import Futhark.CodeGen.RTS.C (backendsAscendPreludeH)
 import Futhark.Error (ErrorClass (..), InternalError (..), compilerBugS, compilerLimitationS)
 import Futhark.IR.GPU.Sizes
 import Data.Loc (Loc)
@@ -39,6 +41,7 @@ import Futhark.Util.Pretty (prettyString, prettyText)
 import System.IO.Unsafe (unsafePerformIO)
 import Language.Futhark.Core (Name)
 import Language.Futhark.Primitive
+import Numeric.Half (fromHalf)
 
 -- | A validated, tiled kernel description.
 data KernelPlan = KernelPlan
@@ -60,9 +63,74 @@ data KernelPlan = KernelPlan
 
 compileKernel :: Ascend.Kernel -> KernelPlan
 compileKernel kernel =
-  case tryVectorized kernel of
-    Just plan -> plan
-    Nothing -> compileScalarKernel kernel
+  checkKernelTypes kernel `seq`
+    case tryVectorized kernel of
+      Just plan -> plan
+      Nothing -> compileScalarKernel kernel
+
+checkKernelTypes :: Ascend.Kernel -> ()
+checkKernelTypes kernel =
+  foldr (\pt rest -> checkPT pt `seq` rest) () (kernelTypes kernel)
+  where
+    checkPT (FloatType Float64) =
+      compilerLimitationS
+        "The Ascend backend does not support f64 inside device kernels."
+    checkPT _ = ()
+
+kernelTypes :: Ascend.Kernel -> [PrimType]
+kernelTypes kernel =
+  [ pt
+    | Ascend.ScalarKArg _ pt <- Ascend.kernelArgs kernel
+  ]
+    ++ codeTypes (Ascend.kernelBody kernel)
+  where
+    codeTypes = go
+      where
+        go Skip = []
+        go (Meta _) = []
+        go (x :>>: y) = go x ++ go y
+        go (DeclareScalar _ _ pt) = [pt]
+        go (SetScalar _ e) = expTypes e
+        go (Read _ _ _ pt _ _) = [pt]
+        go (Write _ _ pt _ _ e) = pt : expTypes e
+        go (For _ bound body) = expTypes bound ++ go body
+        go (While cond body) = expTypes (untyped cond) ++ go body
+        go (If cond t f) = expTypes (untyped cond) ++ go t ++ go f
+        go (SetMem {}) = []
+        go (DeclareMem _ (ScalarSpace _ pt)) = [pt]
+        go (DeclareMem _ _) = []
+        go (Allocate _ _ (ScalarSpace _ pt)) = [pt]
+        go (Allocate _ _ _) = []
+        go (Free {}) = []
+        go (Copy t _ _ _ _ _) = t : []
+        go (Assert cond msg _) = expTypes cond ++ errorTypes msg
+        go (OnFailure body handler) = go body ++ go handler
+        go (DebugPrint _ me) = maybe [] expTypes me
+        go (TracePrint msg) = errorTypes msg
+        go (Call _ _ as) = concatMap argTypes as
+        go (DeclareArray _ pt _) = [pt]
+        go (GetUserParam {}) = []
+        go (Op _) = []
+    argTypes (ExpArg e) = expTypes e
+    argTypes (MemArg _) = []
+    expTypes e =
+      let t = primExpType e
+          subs = case e of
+            LeafExp _ _ -> []
+            ValueExp _ -> []
+            BinOpExp _ x y -> expTypes x ++ expTypes y
+            CmpOpExp _ x y -> expTypes x ++ expTypes y
+            UnOpExp _ x -> expTypes x
+            ConvOpExp _ x -> expTypes x
+            FunExp _ args _ -> concatMap expTypes args
+       in t : subs
+    errorTypes (ErrorMsg parts) =
+      concatMap
+        ( \p -> case p of
+            ErrorString _ -> []
+            ErrorVal pt e -> pt : expTypes e
+        )
+        parts
 
 tryVectorized :: Ascend.Kernel -> Maybe KernelPlan
 tryVectorized kernel = unsafePerformIO $ do
@@ -992,6 +1060,7 @@ wrapperParamName i (Ascend.ScalarKArg {}) = "arg" ++ show i
 wrapperParamName i (Ascend.MemKArg {}) = "mem" ++ show i
 
 wrapperParamType :: Ascend.KernelArg -> String
+wrapperParamType (Ascend.ScalarKArg _ (FloatType Float16)) = "uint16_t"
 wrapperParamType (Ascend.ScalarKArg _ pt) = cType pt
 wrapperParamType (Ascend.MemKArg _ _) = "void*"
 
@@ -1000,7 +1069,7 @@ cType (IntType Int8) = "int8_t"
 cType (IntType Int16) = "int16_t"
 cType (IntType Int32) = "int32_t"
 cType (IntType Int64) = "int64_t"
-cType (FloatType Float16) = "uint16_t"
+cType (FloatType Float16) = "half"
 cType (FloatType Float32) = "float"
 cType (FloatType Float64) = "double"
 cType Bool = "uint8_t"
@@ -1056,40 +1125,7 @@ scalarHeader =
   ]
 
 scalarPrelude :: String
-scalarPrelude =
-  unlines
-    [ "#ifndef FUTHARK_ASCEND_SCALAR_PRELUDE",
-      "#define FUTHARK_ASCEND_SCALAR_PRELUDE",
-      "template<typename T> __aicore__ inline T futhark_sdiv(T x, T y) {",
-      "  T q = x / y; T r = x % y;",
-      "  return (r != 0 && ((x < 0) != (y < 0))) ? q - 1 : q;",
-      "}",
-      "template<typename T> __aicore__ inline T futhark_smod(T x, T y) {",
-      "  T r = x % y;",
-      "  return (r != 0 && ((x < 0) != (y < 0))) ? r + y : r;",
-      "}",
-      "template<typename T> __aicore__ inline T futhark_sceildiv(T x, T y) {",
-      "  T q = x / y; T r = x % y;",
-      "  return (r != 0 && ((x < 0) == (y < 0))) ? q + 1 : q;",
-      "}",
-      "template<typename T> __aicore__ inline T futhark_uceildiv(T x, T y) {",
-      "  return x / y + (x % y != 0 ? 1 : 0);",
-      "}",
-      "template<typename T> __aicore__ inline T futhark_smin(T x, T y) { return x < y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_smax(T x, T y) { return x > y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_umin(T x, T y) { return x < y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_umax(T x, T y) { return x > y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_fmin(T x, T y) { return x < y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_fmax(T x, T y) { return x > y ? x : y; }",
-      "template<typename T> __aicore__ inline T futhark_spow(T x, T y) {",
-      "  T r = 1; T b = x; unsigned long e = (unsigned long)y;",
-      "  while (e) { if (e & 1) r *= b; b *= b; e >>= 1; }",
-      "  return r;",
-      "}",
-      "__aicore__ inline float futrts_sqrt32(float x) { return sqrt(x); }",
-      "#endif",
-      ""
-    ]
+scalarPrelude = T.unpack backendsAscendPreludeH
 
 scalarKernelFun :: Ascend.Kernel -> [String]
 scalarKernelFun kernel =
@@ -1099,7 +1135,13 @@ scalarKernelFun kernel =
       ++ intercalate ", " (scalarKernelParams kernel)
       ++ ") {",
     "  KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);",
-    "  if (GetBlockIdx() != 0) { return; }"
+    "  if (GetBlockIdx() != 0) { return; }",
+    "  TPipe futhark_math_pipe;",
+    "  TBuf<TPosition::VECCALC> futhark_math_tbuf;",
+    "  futhark_math_pipe.InitBuffer(futhark_math_tbuf, 1024);",
+    "  LocalTensor<float> futhark_math_a = futhark_math_tbuf.Get<float>();",
+    "  LocalTensor<float> futhark_math_b = futhark_math_a[8];",
+    "  LocalTensor<float> futhark_math_c = futhark_math_a[16];"
   ]
     ++ scalarBodyLines kernel
     ++ ["}"]
@@ -1206,8 +1248,16 @@ renderScalarCode kernel depth = go
     go (OnFailure body _) = go body
     go (DebugPrint _ _) = pure []
     go (TracePrint _) = pure []
-    go (Call {}) =
-      compilerLimitationS "Ascend scalar kernel does not support device calls yet."
+    go (Call [dst] fname args) =
+      case scalarCall kernel fname args of
+        Just expr ->
+          pure ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
+        Nothing ->
+          compilerLimitationS $
+            "Ascend scalar kernel does not support device call " ++ T.unpack (prettyText fname) ++ " yet."
+    go (Call _ fname _) =
+      compilerLimitationS $
+        "Ascend scalar kernel does not support multi-result device call " ++ T.unpack (prettyText fname) ++ " yet."
     go (GetUserParam {}) =
       compilerLimitationS "Ascend scalar kernel does not support user parameters inside kernels."
     go (DeclareArray v pt vs) =
@@ -1357,7 +1407,7 @@ scalarPrimValue pt pv = case pv of
       else "((int64_t)" ++ show k ++ "LL)"
   FloatValue (Float32Value k) -> renderFloat32Scalar k
   FloatValue (Float64Value k) -> show k
-  FloatValue (Float16Value _) -> "((uint16_t)0)"
+  FloatValue (Float16Value h) -> "((half)(" ++ renderFloat32Scalar (fromHalf h) ++ "))"
   BoolValue True -> "((uint8_t)1)"
   BoolValue False -> "((uint8_t)0)"
   UnitValue -> "((uint8_t)0)"
@@ -1378,42 +1428,53 @@ scalarBinOp op x y = case op of
   Mul Int16 _ -> "((int16_t)(uint16_t)((uint16_t)(" ++ x ++ ") * (uint16_t)(" ++ y ++ ")))"
   Mul Int32 _ -> "((int32_t)(uint32_t)((uint32_t)(" ++ x ++ ") * (uint32_t)(" ++ y ++ ")))"
   Mul Int64 _ -> "((int64_t)(uint64_t)((uint64_t)(" ++ x ++ ") * (uint64_t)(" ++ y ++ ")))"
+  FAdd Float16 -> "futhark_f2h(futhark_h2f(" ++ x ++ ") + futhark_h2f(" ++ y ++ "))"
+  FSub Float16 -> "futhark_f2h(futhark_h2f(" ++ x ++ ") - futhark_h2f(" ++ y ++ "))"
+  FMul Float16 -> "futhark_f2h(futhark_h2f(" ++ x ++ ") * futhark_h2f(" ++ y ++ "))"
+  FDiv Float16 -> "futhark_f2h(futhark_h2f(" ++ x ++ ") / futhark_h2f(" ++ y ++ "))"
+  FMod Float16 -> "futhark_f2h(futhark_fmodf32(futhark_math_a, futhark_math_b, futhark_math_c, futhark_h2f(" ++ x ++ "), futhark_h2f(" ++ y ++ ")))"
   FAdd _ -> "(" ++ x ++ " + " ++ y ++ ")"
   FSub _ -> "(" ++ x ++ " - " ++ y ++ ")"
   FMul _ -> "(" ++ x ++ " * " ++ y ++ ")"
   FDiv _ -> "(" ++ x ++ " / " ++ y ++ ")"
-  FMod _ -> "fmod(" ++ x ++ ", " ++ y ++ ")"
+  FMod _ -> "futhark_fmodf32(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
   SDiv _ _ -> "futhark_sdiv(" ++ x ++ ", " ++ y ++ ")"
   SCeilDiv _ _ -> "futhark_sceildiv(" ++ x ++ ", " ++ y ++ ")"
   SQuot _ _ -> "(" ++ x ++ " / " ++ y ++ ")"
   SRem _ _ -> "(" ++ x ++ " % " ++ y ++ ")"
   SMod _ _ -> "futhark_smod(" ++ x ++ ", " ++ y ++ ")"
-  UDiv it _ -> "((uint" ++ intBits it ++ ")" ++ x ++ " / (uint" ++ intBits it ++ ")" ++ y ++ ")"
-  UCeilDiv it _ -> "futhark_uceildiv((uint" ++ intBits it ++ ")" ++ x ++ ", (uint" ++ intBits it ++ ")" ++ y ++ ")"
-  UMod it _ -> "((uint" ++ intBits it ++ ")" ++ x ++ " % (uint" ++ intBits it ++ ")" ++ y ++ ")"
-  FPow _ -> "pow(" ++ x ++ ", " ++ y ++ ")"
+  UDiv it _ -> "((" ++ uType it ++ ")(" ++ x ++ ") / (" ++ uType it ++ ")(" ++ y ++ "))"
+  UCeilDiv it _ -> "futhark_uceildiv((" ++ uType it ++ ")(" ++ x ++ "), (" ++ uType it ++ ")(" ++ y ++ "))"
+  UMod it _ -> "((" ++ uType it ++ ")(" ++ x ++ ") % (" ++ uType it ++ ")(" ++ y ++ "))"
+  FPow Float16 -> "futhark_f2h(futhark_pow32(futhark_math_a, futhark_math_b, futhark_math_c, futhark_h2f(" ++ x ++ "), futhark_h2f(" ++ y ++ ")))"
+  FPow _ -> "futhark_pow32(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
   SPow _ -> "futhark_spow(" ++ x ++ ", " ++ y ++ ")"
   UPow _ -> "futhark_spow(" ++ x ++ ", " ++ y ++ ")"
   And _ -> "(" ++ x ++ " & " ++ y ++ ")"
   Or _ -> "(" ++ x ++ " | " ++ y ++ ")"
   Xor _ -> "(" ++ x ++ " ^ " ++ y ++ ")"
-  Shl it -> "((" ++ cType (IntType it) ++ ")((uint" ++ intBits it ++ ")(" ++ x ++ ") << ((" ++ y ++ ") & " ++ show (intWidth it - 1) ++ ")))"
-  LShr it -> "((uint" ++ intBits it ++ ")(" ++ x ++ ") >> ((" ++ y ++ ") & " ++ show (intWidth it - 1) ++ "))"
+  Shl it -> "((" ++ cType (IntType it) ++ ")((" ++ uType it ++ ")(" ++ x ++ ") << ((" ++ y ++ ") & " ++ show (intWidth it - 1) ++ ")))"
+  LShr it -> "((" ++ uType it ++ ")(" ++ x ++ ") >> ((" ++ y ++ ") & " ++ show (intWidth it - 1) ++ "))"
   AShr it -> "(" ++ x ++ " >> ((" ++ y ++ ") & " ++ show (intWidth it - 1) ++ "))"
   LogAnd -> "(" ++ x ++ " && " ++ y ++ ")"
   LogOr -> "(" ++ x ++ " || " ++ y ++ ")"
-  SMin it -> "futhark_smin(" ++ x ++ ", " ++ y ++ ")"
-  SMax it -> "futhark_smax(" ++ x ++ ", " ++ y ++ ")"
-  UMin it -> "futhark_umin((uint" ++ intBits it ++ ")" ++ x ++ ", (uint" ++ intBits it ++ ")" ++ y ++ ")"
-  UMax it -> "futhark_umax((uint" ++ intBits it ++ ")" ++ x ++ ", (uint" ++ intBits it ++ ")" ++ y ++ ")"
-  FMin _ -> "futhark_fmin(" ++ x ++ ", " ++ y ++ ")"
-  FMax _ -> "futhark_fmax(" ++ x ++ ", " ++ y ++ ")"
+  SMin _ -> "futhark_smin(" ++ x ++ ", " ++ y ++ ")"
+  SMax _ -> "futhark_smax(" ++ x ++ ", " ++ y ++ ")"
+  UMin it -> "futhark_umin((" ++ uType it ++ ")(" ++ x ++ "), (" ++ uType it ++ ")(" ++ y ++ "))"
+  UMax it -> "futhark_umax((" ++ uType it ++ ")(" ++ x ++ "), (" ++ uType it ++ ")(" ++ y ++ "))"
+  FMin Float16 -> "futhark_f2h(futhark_fmin32(futhark_h2f(" ++ x ++ "), futhark_h2f(" ++ y ++ ")))"
+  FMin _ -> "futhark_fmin32(" ++ x ++ ", " ++ y ++ ")"
+  FMax Float16 -> "futhark_f2h(futhark_fmax32(futhark_h2f(" ++ x ++ "), futhark_h2f(" ++ y ++ ")))"
+  FMax _ -> "futhark_fmax32(" ++ x ++ ", " ++ y ++ ")"
 
 intBits :: IntType -> String
 intBits Int8 = "8"
 intBits Int16 = "16"
 intBits Int32 = "32"
 intBits Int64 = "64"
+
+uType :: IntType -> String
+uType it = "uint" ++ intBits it ++ "_t"
 
 intWidth :: IntType -> Int
 intWidth Int8 = 8
@@ -1423,12 +1484,15 @@ intWidth Int64 = 64
 
 scalarCmpOp :: CmpOp -> String -> String -> String
 scalarCmpOp op x y = case op of
+  CmpEq (FloatType Float16) -> "(futhark_h2f(" ++ x ++ ") == futhark_h2f(" ++ y ++ "))"
   CmpEq _ -> "(" ++ x ++ " == " ++ y ++ ")"
-  CmpUlt it -> "((uint" ++ intBits it ++ ")(" ++ x ++ ") < (uint" ++ intBits it ++ ")(" ++ y ++ "))"
-  CmpUle it -> "((uint" ++ intBits it ++ ")(" ++ x ++ ") <= (uint" ++ intBits it ++ ")(" ++ y ++ "))"
+  CmpUlt it -> "((" ++ uType it ++ ")(" ++ x ++ ") < (" ++ uType it ++ ")(" ++ y ++ "))"
+  CmpUle it -> "((" ++ uType it ++ ")(" ++ x ++ ") <= (" ++ uType it ++ ")(" ++ y ++ "))"
   CmpSlt _ -> "(" ++ x ++ " < " ++ y ++ ")"
   CmpSle _ -> "(" ++ x ++ " <= " ++ y ++ ")"
+  FCmpLt Float16 -> "(futhark_h2f(" ++ x ++ ") < futhark_h2f(" ++ y ++ "))"
   FCmpLt _ -> "(" ++ x ++ " < " ++ y ++ ")"
+  FCmpLe Float16 -> "(futhark_h2f(" ++ x ++ ") <= futhark_h2f(" ++ y ++ "))"
   FCmpLe _ -> "(" ++ x ++ " <= " ++ y ++ ")"
   CmpLlt -> "(!(" ++ x ++ ") && (" ++ y ++ "))"
   CmpLle -> "(!(" ++ x ++ ") || (" ++ y ++ "))"
@@ -1437,34 +1501,139 @@ scalarUnOp :: UnOp -> String -> String
 scalarUnOp op x = case op of
   Neg Bool -> "(!" ++ x ++ ")"
   Neg (IntType it) ->
-    "(" ++ cType (IntType it) ++ ")(0 - (uint" ++ intBits it ++ ")(" ++ x ++ "))"
+    "(" ++ cType (IntType it) ++ ")((0 - (" ++ uType it ++ ")(" ++ x ++ ")))"
+  Neg (FloatType Float16) -> "futhark_f2h(-futhark_h2f(" ++ x ++ "))"
   Neg (FloatType _) -> "(-" ++ x ++ ")"
   Complement _ -> "(~" ++ x ++ ")"
   Abs it ->
-    "((" ++ x ++ ") < 0 ? (" ++ cType (IntType it) ++ ")(0 - (uint" ++ intBits it ++ ")(" ++ x ++ ")) : (" ++ x ++ "))"
-  FAbs _ -> "(" ++ x ++ " < 0 ? -" ++ x ++ " : " ++ x ++ ")"
+    "((" ++ x ++ ") < 0 ? (" ++ cType (IntType it) ++ ")((0 - (" ++ uType it ++ ")(" ++ x ++ "))) : (" ++ x ++ "))"
+  FAbs Float16 -> "futhark_f2h(futhark_fabs32(futhark_h2f(" ++ x ++ ")))"
+  FAbs _ -> "futhark_fabs32(" ++ x ++ ")"
   SSignum _ -> "((" ++ x ++ " > 0 ? 1 : 0) - (" ++ x ++ " < 0 ? 1 : 0))"
   USignum _ -> "((" ++ x ++ " != 0) ? 1 : 0)"
-  FSignum _ -> "((" ++ x ++ " > 0 ? 1 : 0) - (" ++ x ++ " < 0 ? 1 : 0))"
+  FSignum Float16 -> "futhark_f2h(futhark_sign32(futhark_math_a, futhark_math_b, futhark_h2f(" ++ x ++ ")))"
+  FSignum _ -> "futhark_sign32(futhark_math_a, futhark_math_b, " ++ x ++ ")"
+
+scalarCall :: Ascend.Kernel -> Name -> [Arg] -> Maybe String
+scalarCall kernel fname args =
+  case mapM scalarArg args of
+    Nothing -> Nothing
+    Just as -> case mkName rawName as of
+      Just r -> Just r
+      Nothing ->
+        if "16" `isSuffixOf` rawName
+          then mkF16 rawName as
+          else Nothing
+  where
+    scalarArg (ExpArg e) = Just (scalarExp kernel e)
+    scalarArg (MemArg _) = Nothing
+    rawName = T.unpack (prettyText fname)
+    ucall api x = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ")"
+    bcall api x y = api ++ "(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
+    unaryF32 = [("sin32", "futhark_sin32"), ("cos32", "futhark_cos32"), ("tan32", "futhark_tan32"),
+      ("sinh32", "futhark_sinh32"), ("cosh32", "futhark_cosh32"), ("tanh32", "futhark_tanh32"),
+      ("asin32", "futhark_asin32"), ("acos32", "futhark_acos32"), ("atan32", "futhark_atan32"),
+      ("asinh32", "futhark_asinh32"), ("acosh32", "futhark_acosh32"), ("atanh32", "futhark_atanh32"),
+      ("exp32", "futhark_exp32"), ("exp2_32", "futhark_exp2_32"),
+      ("log32", "futhark_log32"), ("log2_32", "futhark_log2_32"), ("log10_32", "futhark_log10_32"),
+      ("log1p_32", "futhark_log1p_32"), ("floor32", "futhark_floor32"), ("ceil32", "futhark_ceil32"),
+      ("round32", "futhark_round32"), ("trunc32", "futhark_trunc32"),
+      ("erf32", "futhark_erf32"), ("erfc32", "futhark_erfc32"), ("lgamma32", "futhark_lgamma32"),
+      ("gamma32", "futhark_gamma32"), ("sinpi32", "futhark_sinpi32"), ("cospi32", "futhark_cospi32"),
+      ("tanpi32", "futhark_tanpi32"), ("asinpi32", "futhark_asinpi32"), ("acospi32", "futhark_acospi32"),
+      ("atanpi32", "futhark_atanpi32")]
+    mkName name as = case (name, as) of
+      ("popc8", [x]) -> Just ("futhark_popc32((uint32_t)((uint8_t)(" ++ x ++ ")))")
+      ("popc16", [x]) -> Just ("futhark_popc32((uint32_t)((uint16_t)(" ++ x ++ ")))")
+      ("popc32", [x]) -> Just ("futhark_popc32((uint32_t)(" ++ x ++ "))")
+      ("popc64", [x]) -> Just ("futhark_popc64((uint64_t)(" ++ x ++ "))")
+      ("clz8", [x]) -> Just ("futhark_clz32((uint32_t)((uint8_t)(" ++ x ++ ")), 8)")
+      ("clz16", [x]) -> Just ("futhark_clz32((uint32_t)((uint16_t)(" ++ x ++ ")), 16)")
+      ("clz32", [x]) -> Just ("futhark_clz32((uint32_t)(" ++ x ++ "), 32)")
+      ("clz64", [x]) -> Just ("futhark_clz64((uint64_t)(" ++ x ++ "))")
+      ("ctz8", [x]) -> Just ("futhark_ctz32((uint32_t)((uint8_t)(" ++ x ++ ")), 8)")
+      ("ctz16", [x]) -> Just ("futhark_ctz32((uint32_t)((uint16_t)(" ++ x ++ ")), 16)")
+      ("ctz32", [x]) -> Just ("futhark_ctz32((uint32_t)(" ++ x ++ "), 32)")
+      ("ctz64", [x]) -> Just ("futhark_ctz64((uint64_t)(" ++ x ++ "))")
+      ("umul_hi8", [x, y]) -> Just ("(int32_t)(((uint32_t)((uint8_t)(" ++ x ++ ")) * (uint32_t)((uint8_t)(" ++ y ++ "))) >> 8)")
+      ("umul_hi16", [x, y]) -> Just ("(int32_t)(((uint32_t)((uint16_t)(" ++ x ++ ")) * (uint32_t)((uint16_t)(" ++ y ++ "))) >> 16)")
+      ("umul_hi32", [x, y]) -> Just ("futhark_umul_hi32((uint32_t)(" ++ x ++ "), (uint32_t)(" ++ y ++ "))")
+      ("umul_hi64", [x, y]) -> Just ("futhark_umul_hi64((uint64_t)(" ++ x ++ "), (uint64_t)(" ++ y ++ "))")
+      ("smul_hi8", [x, y]) -> Just ("(int32_t)(((int32_t)(int8_t)(" ++ x ++ ") * (int32_t)(int8_t)(" ++ y ++ ")) >> 8)")
+      ("smul_hi16", [x, y]) -> Just ("(int32_t)(((int32_t)(int16_t)(" ++ x ++ ") * (int32_t)(int16_t)(" ++ y ++ ")) >> 16)")
+      ("smul_hi32", [x, y]) -> Just ("futhark_smul_hi32((int32_t)(" ++ x ++ "), (int32_t)(" ++ y ++ "))")
+      ("smul_hi64", [x, y]) -> Just ("futhark_smul_hi64((int64_t)(" ++ x ++ "), (int64_t)(" ++ y ++ "))")
+      ("umad_hi8", [x, y, z]) -> Just ("(int8_t)((uint8_t)(futhark_umul_hi32((uint32_t)((uint8_t)(" ++ x ++ ")), (uint32_t)((uint8_t)(" ++ y ++ "))) + (uint32_t)((uint8_t)(" ++ z ++ "))))")
+      ("umad_hi16", [x, y, z]) -> Just ("(int16_t)((uint16_t)(futhark_umul_hi32((uint32_t)((uint16_t)(" ++ x ++ ")), (uint32_t)((uint16_t)(" ++ y ++ "))) + (uint32_t)((uint16_t)(" ++ z ++ "))))")
+      ("umad_hi32", [x, y, z]) -> Just ("(int32_t)((uint32_t)(futhark_umul_hi32((uint32_t)(" ++ x ++ "), (uint32_t)(" ++ y ++ "))) + (uint32_t)(" ++ z ++ "))")
+      ("umad_hi64", [x, y, z]) -> Just ("(int64_t)((uint64_t)(futhark_umul_hi64((uint64_t)(" ++ x ++ "), (uint64_t)(" ++ y ++ "))) + (uint64_t)(" ++ z ++ "))")
+      ("smad_hi8", [x, y, z]) -> Just ("(int8_t)(((int32_t)(int8_t)(" ++ x ++ ") * (int32_t)(int8_t)(" ++ y ++ ") >> 8) + (int32_t)(int8_t)(" ++ z ++ "))")
+      ("smad_hi16", [x, y, z]) -> Just ("(int16_t)(((int32_t)(int16_t)(" ++ x ++ ") * (int32_t)(int16_t)(" ++ y ++ ") >> 16) + (int32_t)(int16_t)(" ++ z ++ "))")
+      ("smad_hi32", [x, y, z]) -> Just ("(int32_t)(futhark_smul_hi32((int32_t)(" ++ x ++ "), (int32_t)(" ++ y ++ ")) + (int32_t)(" ++ z ++ "))")
+      ("smad_hi64", [x, y, z]) -> Just ("(int64_t)(futhark_smul_hi64((int64_t)(" ++ x ++ "), (int64_t)(" ++ y ++ ")) + (int64_t)(" ++ z ++ "))")
+      ("sqrt32", [x]) -> Just ("futhark_sqrt32(" ++ x ++ ")")
+      ("rsqrt32", [x]) -> Just ("futhark_rsqrt32(" ++ x ++ ")")
+      ("fabs32", [x]) -> Just ("futhark_fabs32(" ++ x ++ ")")
+      ("isinf32", [x]) -> Just ("futhark_isinf32(" ++ x ++ ")")
+      ("isnan32", [x]) -> Just ("futhark_isnan32(" ++ x ++ ")")
+      ("sign32", [x]) -> Just (ucall "futhark_sign32" x)
+      ("cbrt32", [x]) -> Just ("futhark_cbrt32(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ")")
+      ("nextafter32", [x, y]) -> Just ("futhark_nextafter32(" ++ x ++ ", " ++ y ++ ")")
+      ("copysign32", [x, y]) -> Just ("futhark_copysign32(" ++ x ++ ", " ++ y ++ ")")
+      ("hypot32", [x, y]) -> Just ("futhark_hypot32(" ++ x ++ ", " ++ y ++ ")")
+      ("ldexp32", [x, y]) -> Just ("futhark_ldexp32(" ++ x ++ ", (int32_t)(" ++ y ++ "))")
+      ("atan2_32", [x, y]) -> Just (bpair "futhark_atan2_32" x y)
+      ("atan2pi_32", [x, y]) -> Just (bpair "futhark_atan2pi_32" x y)
+      ("lerp32", [x, y, z]) -> Just ("futhark_lerp32(" ++ x ++ ", " ++ y ++ ", " ++ z ++ ")")
+      ("mad32", [x, y, z]) -> Just ("((" ++ x ++ ") * (" ++ y ++ ") + (" ++ z ++ "))")
+      ("fma32", [x, y, z]) -> Just ("((" ++ x ++ ") * (" ++ y ++ ") + (" ++ z ++ "))")
+      (_, [x]) -> case lookup name unaryF32 of
+        Just api -> Just (ucall api x)
+        Nothing -> Nothing
+      _ -> Nothing
+    bpair api x y = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ", " ++ y ++ ")"
+    mkF16 name as = case (name, as) of
+      ("nextafter16", [x, y]) -> Just ("futhark_nextafter16(" ++ x ++ ", " ++ y ++ ")")
+      ("copysign16", [x, y]) -> Just ("futhark_copysign16(" ++ x ++ ", " ++ y ++ ")")
+      ("isinf16", [x]) -> Just ("futhark_isinf16(" ++ x ++ ")")
+      ("isnan16", [x]) -> Just ("futhark_isnan16(" ++ x ++ ")")
+      ("ldexp16", [x, y]) -> Just ("futhark_f2h(futhark_ldexp32(futhark_h2f(" ++ x ++ "), (int32_t)(" ++ y ++ ")))")
+      _ ->
+        let name32 = take (length name - 2) name ++ "32"
+         in if name32 == "" then Nothing else
+              fmap
+                (\e -> "futhark_f2h(" ++ e ++ ")")
+                (mkName name32 (map (\x -> "futhark_h2f(" ++ x ++ ")") as))
 
 scalarConvOp :: ConvOp -> String -> String
 scalarConvOp op x = case op of
-  ZExt t0 t1 -> "((" ++ cType (IntType t1) ++ ")((uint" ++ intBits t0 ++ ")(" ++ x ++ ")))"
+  ZExt t0 t1 -> "((" ++ cType (IntType t1) ++ ")((" ++ uType t0 ++ ")(" ++ x ++ ")))"
   SExt _ t1 -> "((" ++ cType (IntType t1) ++ ")(" ++ x ++ "))"
+  FPConv Float16 Float16 -> x
+  FPConv Float16 Float32 -> "((float)(" ++ x ++ "))"
+  FPConv Float32 Float16 -> "((half)(" ++ x ++ "))"
   FPConv _ t1 -> "((" ++ cType (FloatType t1) ++ ")(" ++ x ++ "))"
-  FPToUI _ t -> "(uint" ++ intBits t ++ ")(" ++ x ++ ")"
-  FPToSI _ t -> "((" ++ cType (IntType t) ++ ")(" ++ x ++ "))"
-  UIToFP it ft -> "((" ++ cFloatType ft ++ ")((uint" ++ intBits it ++ ")(" ++ x ++ ")))"
+  FPToUI Float16 t -> "futhark_fptoui" ++ intBits t ++ "(futhark_h2f(" ++ x ++ "))"
+  FPToUI _ t -> "futhark_fptoui" ++ intBits t ++ "(" ++ x ++ ")"
+  FPToSI Float16 t -> "((" ++ cType (IntType t) ++ ")futhark_fptosi64(futhark_h2f(" ++ x ++ ")))"
+  FPToSI _ t -> "((" ++ cType (IntType t) ++ ")futhark_fptosi64(" ++ x ++ "))"
+  UIToFP it Float16 -> "((half)futhark_uitofp" ++ intBits it ++ "(" ++ x ++ "))"
+  UIToFP it _ -> "futhark_uitofp" ++ intBits it ++ "(" ++ x ++ ")"
+  SIToFP _ Float16 -> "((half)((float)(" ++ x ++ ")))"
   SIToFP _ ft -> "((" ++ cFloatType ft ++ ")(" ++ x ++ "))"
+  FPToBits Float16 -> "futhark_fptobits_f16_i16(" ++ x ++ ")"
   FPToBits _ -> "futhark_fptobits_f32_i32(" ++ x ++ ")"
+  BitsToFP Float16 -> "futhark_bitstofp_i16_f16(" ++ x ++ ")"
   BitsToFP _ -> "futhark_bitstofp_i32_f32(" ++ x ++ ")"
   IToB _ -> "((" ++ x ++ ") != 0)"
   BToI t -> "((" ++ cType (IntType t) ++ ")((" ++ x ++ ") ? 1 : 0))"
+  FToB Float16 -> "(futhark_h2f(" ++ x ++ ") != 0.0f)"
   FToB _ -> "((" ++ x ++ ") != 0)"
+  BToF Float16 -> "((half)((" ++ x ++ ") ? 1.0f : 0.0f))"
   BToF _ -> "((" ++ x ++ ") ? 1.0f : 0.0f)"
 
 cFloatType :: FloatType -> String
-cFloatType Float16 = "uint16_t"
+cFloatType Float16 = "half"
 cFloatType Float32 = "float"
 cFloatType Float64 = "double"
 
@@ -1492,6 +1661,8 @@ scalarWrapper kernel =
         ]
           ++ [ case arg of
                  Ascend.MemKArg {} -> "(GM_ADDR)" ++ wrapperParamName i arg
+                 Ascend.ScalarKArg _ (FloatType Float16) ->
+                   "futhark_half_from_bits((uint16_t)" ++ wrapperParamName i arg ++ ")"
                  Ascend.ScalarKArg {} -> wrapperParamName i arg
                | (i, arg) <- kargs
              ]
