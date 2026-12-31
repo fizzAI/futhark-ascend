@@ -263,6 +263,7 @@ static void ascend_free(struct futhark_context *ctx, void *mem,
     return;
   }
   if (ascend_set_context(ctx) == ACL_SUCCESS) {
+    (void)ascend_sync(ctx);
     (void)aclrtFree(mem);
   }
 }
@@ -278,9 +279,9 @@ static int ascend_memcpy_d2d(struct futhark_context *ctx,
   }
   ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
   ASCEND_SUCCEED_OR_RETURN(
-      aclrtMemcpy((unsigned char *)dst + dst_off, (size_t)nbytes,
-                  (const unsigned char *)src + src_off, (size_t)nbytes,
-                  ACL_MEMCPY_DEVICE_TO_DEVICE));
+      aclrtMemcpyAsync((unsigned char *)dst + dst_off, (size_t)nbytes,
+                       (const unsigned char *)src + src_off, (size_t)nbytes,
+                       ACL_MEMCPY_DEVICE_TO_DEVICE, ctx->stream));
   return FUTHARK_SUCCESS;
 }
 
@@ -295,9 +296,10 @@ static int ascend_memcpy_h2d(struct futhark_context *ctx,
   }
   ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
   ASCEND_SUCCEED_OR_RETURN(
-      aclrtMemcpy((unsigned char *)dst + dst_off, (size_t)nbytes,
-                  src + src_off, (size_t)nbytes,
-                  ACL_MEMCPY_HOST_TO_DEVICE));
+      aclrtMemcpyAsync((unsigned char *)dst + dst_off, (size_t)nbytes,
+                       src + src_off, (size_t)nbytes,
+                       ACL_MEMCPY_HOST_TO_DEVICE, ctx->stream));
+  ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
   return FUTHARK_SUCCESS;
 }
 
@@ -312,9 +314,10 @@ static int ascend_memcpy_d2h(struct futhark_context *ctx,
   }
   ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
   ASCEND_SUCCEED_OR_RETURN(
-      aclrtMemcpy(dst + dst_off, (size_t)nbytes,
-                  (const unsigned char *)src + src_off, (size_t)nbytes,
-                  ACL_MEMCPY_DEVICE_TO_HOST));
+      aclrtMemcpyAsync(dst + dst_off, (size_t)nbytes,
+                       (const unsigned char *)src + src_off, (size_t)nbytes,
+                       ACL_MEMCPY_DEVICE_TO_HOST, ctx->stream));
+  ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
   return FUTHARK_SUCCESS;
 }
 

@@ -13,13 +13,14 @@ where
 import Control.Monad
 import Data.List (intercalate)
 import Data.Map.Strict qualified as M
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Futhark.CodeGen.Backends.Ascend.Kernel
 import Futhark.CodeGen.Backends.GenericC qualified as GC
 import Futhark.CodeGen.Backends.GenericC.Options
 import Futhark.CodeGen.ImpCode.Ascend qualified as Imp
 import Futhark.CodeGen.ImpGen.Ascend qualified as ImpGen
-import Futhark.CodeGen.RTS.C (backendsAscendH)
+import Futhark.CodeGen.RTS.C (backendsAscendH, backendsAscendPreludeH)
 import Futhark.Error
 import Futhark.Util (zEncodeText)
 import Futhark.Util.Pretty (prettyString, prettyText)
@@ -101,11 +102,39 @@ compileProg ::
   m (ImpGen.Warnings, GC.CParts, T.Text)
 compileProg version prog = do
   (ws, Imp.Program kernels host_defs) <- ImpGen.compileProg prog
-  let mk_info (name, kernel) = (name, (kernel, compileKernel kernel))
+  let funs = case host_defs of
+        Imp.Definitions _ _ _ (Imp.Functions fs) -> M.fromList fs
+      fun_names = M.keysSet funs
+      called code = Imp.calledFuncs (const mempty) code `S.intersection` fun_names
+      initial = S.unions [called (Imp.kernelBody k) | (_, k) <- kernels]
+      device_funs = close_calls initial
+        where
+          close_calls seen =
+            let next =
+                  seen
+                    <> S.unions
+                      [ called (Imp.functionBody fn)
+                        | n <- S.toList seen,
+                          Just fn <- [M.lookup n funs]
+                      ]
+             in if next == seen then seen else close_calls next
+      device_src =
+        concat
+          [ renderDeviceFunction device_funs n fn
+            | (n, fn) <- M.toList funs,
+              n `S.member` device_funs
+          ]
+      mk_info (name, kernel) = (name, (kernel, compileKernel device_funs kernel))
       infos = M.fromList $ map mk_info kernels
       asc_source =
         T.unlines $
-          ["#include \"kernel_operator.h\"", "", T.pack copyKernelSource]
+          [ "#include \"kernel_operator.h\"",
+            "",
+            "using namespace AscendC;"
+          ]
+            ++ [backendsAscendPreludeH]
+            ++ [T.pack copyKernelSource]
+            ++ map T.pack device_src
             ++ map (planSource . snd) (M.elems infos)
   cparts <-
     GC.compileProg

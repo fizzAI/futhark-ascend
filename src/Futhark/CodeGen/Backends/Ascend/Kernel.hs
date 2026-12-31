@@ -2,6 +2,8 @@
 module Futhark.CodeGen.Backends.Ascend.Kernel
   ( KernelPlan (..),
     compileKernel,
+    renderDeviceFunction,
+    deviceFunName,
     wrapperName,
     wrapperParamType,
     wrapperParamName,
@@ -13,6 +15,7 @@ import Control.Monad
 import Control.Monad.State.Strict
 import Data.List (intercalate, isSuffixOf)
 import Data.Map.Strict qualified as M
+import Data.Set qualified as S
 import Data.Text qualified as T
 import Futhark.Analysis.PrimExp (PrimExp (..), primExpType)
 import Futhark.CodeGen.ImpCode
@@ -25,6 +28,7 @@ import Futhark.CodeGen.ImpCode
     ErrorMsgPart (..),
     Exp,
     Space (..),
+    SubExp (..),
     TExp,
     TPrimExp (..),
     VName,
@@ -39,7 +43,7 @@ import Data.Loc (Loc)
 import Futhark.Util (zEncodeText)
 import Futhark.Util.Pretty (prettyString, prettyText)
 import System.IO.Unsafe (unsafePerformIO)
-import Language.Futhark.Core (Name)
+import Language.Futhark.Core (Name, VName (..), nameFromString)
 import Language.Futhark.Primitive
 import Numeric.Half (fromHalf)
 
@@ -61,12 +65,12 @@ data KernelPlan = KernelPlan
     planSource :: T.Text
   }
 
-compileKernel :: Ascend.Kernel -> KernelPlan
-compileKernel kernel =
+compileKernel :: S.Set Name -> Ascend.Kernel -> KernelPlan
+compileKernel deviceFuns kernel =
   checkKernelTypes kernel `seq`
     case tryVectorized kernel of
       Just plan -> plan
-      Nothing -> compileScalarKernel kernel
+      Nothing -> compileScalarKernel deviceFuns kernel
 
 checkKernelTypes :: Ascend.Kernel -> ()
 checkKernelTypes kernel =
@@ -1079,8 +1083,8 @@ cType Unit = "uint8_t"
 -- imperative kernel code by executing it sequentially on one Vector
 -- core, using direct scalar global-memory accesses.  It is used when
 -- the vectorised planner cannot prove that a kernel fits its subset.
-compileScalarKernel :: Ascend.Kernel -> KernelPlan
-compileScalarKernel kernel =
+compileScalarKernel :: S.Set Name -> Ascend.Kernel -> KernelPlan
+compileScalarKernel deviceFuns kernel =
   KernelPlan
     { planKernelName = Ascend.kernelName kernel,
       planUBBytesPerElem = 1,
@@ -1091,8 +1095,16 @@ compileScalarKernel kernel =
       planUsesUB = False,
       planSingleBlock = True,
       planFailures = Ascend.kernelFailures kernel,
-      planSource = renderScalarSource kernel
+      planSource = renderScalarSource deviceFuns kernel
     }
+
+constDim :: SubExp -> Maybe Integer
+constDim (Constant (IntValue v)) = Just $ case v of
+  Int8Value k -> toInteger k
+  Int16Value k -> toInteger k
+  Int32Value k -> toInteger k
+  Int64Value k -> toInteger k
+constDim _ = Nothing
 
 scalarName :: Ascend.Kernel -> VName -> String
 scalarName kernel v
@@ -1105,13 +1117,13 @@ memName kernel v
   | Just (i, _) <- M.lookup v (memArgMap kernel) = "mem" ++ show i
   | otherwise = localIdent v
 
-renderScalarSource :: Ascend.Kernel -> T.Text
-renderScalarSource kernel =
+renderScalarSource :: S.Set Name -> Ascend.Kernel -> T.Text
+renderScalarSource deviceFuns kernel =
   T.unlines $
     map T.pack $
       concat
         [ scalarHeader,
-          scalarKernelFun kernel,
+          scalarKernelFun deviceFuns kernel,
           scalarWrapper kernel
         ]
 
@@ -1127,8 +1139,8 @@ scalarHeader =
 scalarPrelude :: String
 scalarPrelude = T.unpack backendsAscendPreludeH
 
-scalarKernelFun :: Ascend.Kernel -> [String]
-scalarKernelFun kernel =
+scalarKernelFun :: S.Set Name -> Ascend.Kernel -> [String]
+scalarKernelFun deviceFuns kernel =
   [ "extern \"C\" __global__ __aicore__ void "
       ++ T.unpack (zEncodeText $ prettyText (Ascend.kernelName kernel))
       ++ "("
@@ -1143,7 +1155,7 @@ scalarKernelFun kernel =
     "  LocalTensor<float> futhark_math_b = futhark_math_a[8];",
     "  LocalTensor<float> futhark_math_c = futhark_math_a[16];"
   ]
-    ++ scalarBodyLines kernel
+    ++ scalarBodyLines deviceFuns kernel
     ++ ["}"]
 
 scalarKernelParams :: Ascend.Kernel -> [String]
@@ -1159,9 +1171,9 @@ scalarKernelParams kernel =
          | (i, arg) <- zip [(0 :: Int) ..] (Ascend.kernelArgs kernel)
        ]
 
-scalarBodyLines :: Ascend.Kernel -> [String]
-scalarBodyLines kernel =
-  let body_lines = evalState (renderScalarCode kernel 0 (Ascend.kernelBody kernel)) 0
+scalarBodyLines :: S.Set Name -> Ascend.Kernel -> [String]
+scalarBodyLines deviceFuns kernel =
+  let body_lines = evalState (renderScalarCode deviceFuns kernel 0 (Ascend.kernelBody kernel)) 0
    in case Ascend.kernelKind kernel of
         Ascend.BatchKernel -> body_lines
         Ascend.ElementKernel ->
@@ -1170,8 +1182,8 @@ scalarBodyLines kernel =
             ++ map ("  " ++) body_lines
             ++ ["  }"]
 
-renderScalarCode :: Ascend.Kernel -> Int -> Code Ascend.KernelOp -> State Int [String]
-renderScalarCode kernel depth = go
+renderScalarCode :: S.Set Name -> Ascend.Kernel -> Int -> Code op -> State Int [String]
+renderScalarCode deviceFuns kernel depth = go
   where
     go Skip = pure []
     go (Meta _) = pure []
@@ -1189,7 +1201,7 @@ renderScalarCode kernel depth = go
     go (Write mem (Count off) pt space _vol e) =
       pure $ renderScalarWrite kernel mem off pt space e
     go (For i bound body) = do
-      body_lines <- renderScalarCode kernel (depth + 1) body
+      body_lines <- renderScalarCode deviceFuns kernel (depth + 1) body
       let it = primExpType bound
           iv = scalarName kernel i
       pure $
@@ -1208,14 +1220,14 @@ renderScalarCode kernel depth = go
           ++ map ("  " ++) body_lines
           ++ ["  }"]
     go (While cond body) = do
-      body_lines <- renderScalarCode kernel (depth + 1) body
+      body_lines <- renderScalarCode deviceFuns kernel (depth + 1) body
       pure $
         ["  while (" ++ scalarExp kernel (untyped cond) ++ ") {"]
           ++ map ("  " ++) body_lines
           ++ ["  }"]
     go (If cond t f) = do
-      t_lines <- renderScalarCode kernel (depth + 1) t
-      f_lines <- renderScalarCode kernel (depth + 1) f
+      t_lines <- renderScalarCode deviceFuns kernel (depth + 1) t
+      f_lines <- renderScalarCode deviceFuns kernel (depth + 1) f
       pure $
         ["  if (" ++ scalarExp kernel (untyped cond) ++ ") {"]
           ++ map ("  " ++) t_lines
@@ -1226,8 +1238,18 @@ renderScalarCode kernel depth = go
       pure ["  " ++ memName kernel dst ++ " = " ++ memName kernel src ++ ";"]
     go (DeclareMem v space)
       | Just _ <- M.lookup v (memArgMap kernel) = pure []
+      | ScalarSpace dims pt <- space =
+          case mapM constDim dims of
+            Just ds ->
+              let n = max 1 (product ds)
+               in pure ["  " ++ cType pt ++ " " ++ localIdent v ++ "[" ++ show n ++ "];"]
+            Nothing ->
+              compilerLimitationS
+                "Ascend scalar kernel does not yet support dynamically sized kernel-local arrays."
       | otherwise =
-          pure ["  " ++ memDeclType space ++ " " ++ localIdent v ++ " = 0;"]
+          compilerLimitationS $
+            "Ascend scalar kernel has unsupported kernel-local memory space "
+              ++ prettyString space
     go (Allocate v (Count size) (ScalarSpace {})) =
       pure
         [ "  // scalar-space allocation for " ++ localIdent v
@@ -1249,7 +1271,7 @@ renderScalarCode kernel depth = go
     go (DebugPrint _ _) = pure []
     go (TracePrint _) = pure []
     go (Call [dst] fname args) =
-      case scalarCall kernel fname args of
+      case scalarCall deviceFuns kernel fname args of
         Just expr ->
           pure ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
         Nothing ->
@@ -1514,19 +1536,33 @@ scalarUnOp op x = case op of
   FSignum Float16 -> "futhark_f2h(futhark_sign32(futhark_math_a, futhark_math_b, futhark_h2f(" ++ x ++ ")))"
   FSignum _ -> "futhark_sign32(futhark_math_a, futhark_math_b, " ++ x ++ ")"
 
-scalarCall :: Ascend.Kernel -> Name -> [Arg] -> Maybe String
-scalarCall kernel fname args =
+scalarCall :: S.Set Name -> Ascend.Kernel -> Name -> [Arg] -> Maybe String
+scalarCall deviceFuns kernel fname args =
   case mapM scalarArg args of
-    Nothing -> Nothing
     Just as -> case mkName rawName as of
       Just r -> Just r
       Nothing ->
         if "16" `isSuffixOf` rawName
-          then mkF16 rawName as
-          else Nothing
+          then case mkF16 rawName as of
+            Just r -> Just r
+            Nothing -> userCall
+          else userCall
+    Nothing -> userCall
   where
     scalarArg (ExpArg e) = Just (scalarExp kernel e)
     scalarArg (MemArg _) = Nothing
+    userCall
+      | fname `S.member` deviceFuns =
+          Just $
+            deviceFunName fname
+              ++ "("
+              ++ intercalate
+                ", "
+                (map callArg args ++ ["failure_flag", "failure_args"])
+              ++ ")"
+      | otherwise = Nothing
+    callArg (ExpArg e) = scalarExp kernel e
+    callArg (MemArg v) = "(GM_ADDR)" ++ memName kernel v
     rawName = T.unpack (prettyText fname)
     ucall api x = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ")"
     bcall api x y = api ++ "(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
@@ -1605,6 +1641,62 @@ scalarCall kernel fname args =
                 (\e -> "futhark_f2h(" ++ e ++ ")")
                 (mkName name32 (map (\x -> "futhark_h2f(" ++ x ++ ")") as))
 
+deviceFunName :: Name -> String
+deviceFunName name = "futhark_dev_" ++ zEncodeTextString (prettyText name)
+
+renderDeviceFunction ::
+  S.Set Name ->
+  Name ->
+  Ascend.FunctionT Ascend.HostOp ->
+  [String]
+renderDeviceFunction deviceFuns name fn =
+  case Ascend.functionOutput fn of
+    [Ascend.ScalarParam outv outpt] ->
+      let inputs = Ascend.functionInput fn
+          kargs = map paramToKArg inputs
+          dummyFlat = VName (nameFromString "futhark_dev_unused") (-1)
+          pseudoKernel =
+            Ascend.Kernel
+              { Ascend.kernelName = name,
+                Ascend.kernelKind = Ascend.ElementKernel,
+                Ascend.kernelElements = TPrimExp (ValueExp (IntValue (Int64Value 0))),
+                Ascend.kernelFlat = dummyFlat,
+                Ascend.kernelArgs = kargs,
+                Ascend.kernelFailures = [],
+                Ascend.kernelBody = Ascend.Skip
+              }
+          params =
+            [ case arg of
+                Ascend.ScalarKArg _ pt -> cType pt ++ " " ++ argParamName arg i
+                Ascend.MemKArg {} -> "GM_ADDR " ++ argParamName arg i
+              | (i, arg) <- zip [(0 :: Int) ..] kargs
+            ]
+              ++ ["GM_ADDR failure_flag", "GM_ADDR failure_args"]
+          bodyLines =
+            evalState
+              (renderScalarCode deviceFuns pseudoKernel 0 (Ascend.functionBody fn))
+              0
+       in [ "extern \"C\" __aicore__ inline "
+              ++ cType outpt
+              ++ " "
+              ++ deviceFunName name
+              ++ "("
+              ++ intercalate ", " params
+              ++ ") {",
+            "  "
+              ++ cType outpt
+              ++ " "
+              ++ localIdent outv
+              ++ ";"
+          ]
+            ++ bodyLines
+            ++ ["  return " ++ localIdent outv ++ ";", "}"]
+    _ ->
+      compilerLimitationS
+        "Ascend backend supports only single scalar-result device functions."
+  where
+    paramToKArg (Ascend.ScalarParam v pt) = Ascend.ScalarKArg v pt
+    paramToKArg (Ascend.MemParam v sp) = Ascend.MemKArg v sp
 scalarConvOp :: ConvOp -> String -> String
 scalarConvOp op x = case op of
   ZExt t0 t1 -> "((" ++ cType (IntType t1) ++ ")((" ++ uType t0 ++ ")(" ++ x ++ ")))"
