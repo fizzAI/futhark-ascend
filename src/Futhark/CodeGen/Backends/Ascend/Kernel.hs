@@ -43,7 +43,7 @@ import Data.Loc (Loc)
 import Futhark.Util (zEncodeText)
 import Futhark.Util.Pretty (prettyString, prettyText)
 import System.IO.Unsafe (unsafePerformIO)
-import Language.Futhark.Core (Name, VName (..), nameFromString)
+import Language.Futhark.Core (Name, VName (..), locText, nameFromString, prettyStacktrace)
 import Language.Futhark.Primitive
 import Numeric.Half (fromHalf)
 
@@ -61,7 +61,7 @@ data KernelPlan = KernelPlan
     planNumTempSlots :: Int,
     planUsesUB :: Bool,
     planSingleBlock :: Bool,
-    planFailures :: [Ascend.KernelFailure],
+    planFailures :: M.Map Int Ascend.KernelFailure,
     planSource :: T.Text
   }
 
@@ -171,7 +171,7 @@ compileVectorizedKernel kernel =
             planNumTempSlots = psNumTemps st,
             planUsesUB = True,
             planSingleBlock = False,
-            planFailures = [],
+            planFailures = M.empty,
             planSource = source
           }
 
@@ -1094,7 +1094,7 @@ compileScalarKernel deviceFuns kernel =
       planNumTempSlots = 0,
       planUsesUB = False,
       planSingleBlock = True,
-      planFailures = Ascend.kernelFailures kernel,
+      planFailures = M.fromList (zip [(0 :: Int) ..] (Ascend.kernelFailures kernel)),
       planSource = renderScalarSource deviceFuns kernel
     }
 
@@ -1173,7 +1173,7 @@ scalarKernelParams kernel =
 
 scalarBodyLines :: S.Set Name -> Ascend.Kernel -> [String]
 scalarBodyLines deviceFuns kernel =
-  let body_lines = evalState (renderScalarCode deviceFuns kernel 0 (Ascend.kernelBody kernel)) 0
+  let body_lines = evalState (renderScalarCode deviceFuns kernel Nothing 0 (Ascend.kernelBody kernel)) 0
    in case Ascend.kernelKind kernel of
         Ascend.BatchKernel -> body_lines
         Ascend.ElementKernel ->
@@ -1182,8 +1182,14 @@ scalarBodyLines deviceFuns kernel =
             ++ map ("  " ++) body_lines
             ++ ["  }"]
 
-renderScalarCode :: S.Set Name -> Ascend.Kernel -> Int -> Code op -> State Int [String]
-renderScalarCode deviceFuns kernel depth = go
+renderScalarCode ::
+  S.Set Name ->
+  Ascend.Kernel ->
+  Maybe PrimType ->
+  Int ->
+  Code op ->
+  State Int [String]
+renderScalarCode deviceFuns kernel mret depth = go
   where
     go Skip = pure []
     go (Meta _) = pure []
@@ -1201,7 +1207,7 @@ renderScalarCode deviceFuns kernel depth = go
     go (Write mem (Count off) pt space _vol e) =
       pure $ renderScalarWrite kernel mem off pt space e
     go (For i bound body) = do
-      body_lines <- renderScalarCode deviceFuns kernel (depth + 1) body
+      body_lines <- renderScalarCode deviceFuns kernel mret (depth + 1) body
       let it = primExpType bound
           iv = scalarName kernel i
       pure $
@@ -1220,14 +1226,14 @@ renderScalarCode deviceFuns kernel depth = go
           ++ map ("  " ++) body_lines
           ++ ["  }"]
     go (While cond body) = do
-      body_lines <- renderScalarCode deviceFuns kernel (depth + 1) body
+      body_lines <- renderScalarCode deviceFuns kernel mret (depth + 1) body
       pure $
         ["  while (" ++ scalarExp kernel (untyped cond) ++ ") {"]
           ++ map ("  " ++) body_lines
           ++ ["  }"]
     go (If cond t f) = do
-      t_lines <- renderScalarCode deviceFuns kernel (depth + 1) t
-      f_lines <- renderScalarCode deviceFuns kernel (depth + 1) f
+      t_lines <- renderScalarCode deviceFuns kernel mret (depth + 1) t
+      f_lines <- renderScalarCode deviceFuns kernel mret (depth + 1) f
       pure $
         ["  if (" ++ scalarExp kernel (untyped cond) ++ ") {"]
           ++ map ("  " ++) t_lines
@@ -1266,17 +1272,27 @@ renderScalarCode deviceFuns kernel depth = go
     go (Assert cond msg locs) = do
       idx <- get
       put (idx + 1)
-      pure $ renderScalarAssert kernel idx cond msg locs
+      pure $ renderScalarAssert kernel mret idx cond msg locs
     go (OnFailure body _) = go body
     go (DebugPrint _ _) = pure []
     go (TracePrint _) = pure []
     go (Call [dst] fname args) =
       case scalarCall deviceFuns kernel fname args of
-        Just expr ->
-          pure ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
+        Just expr -> do
+          let assign = ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
+              check
+                | fname `S.member` deviceFuns =
+                    [ "  if (((__gm__ int32_t*)failure_flag)[0] >= 0) { "
+                        ++ failReturn mret
+                        ++ " }"
+                    ]
+                | otherwise = []
+          pure (assign ++ check)
         Nothing ->
           compilerLimitationS $
-            "Ascend scalar kernel does not support device call " ++ T.unpack (prettyText fname) ++ " yet."
+            "Ascend scalar kernel does not support device call "
+              ++ T.unpack (prettyText fname)
+              ++ " yet."
     go (Call _ fname _) =
       compilerLimitationS $
         "Ascend scalar kernel does not support multi-result device call " ++ T.unpack (prettyText fname) ++ " yet."
@@ -1382,16 +1398,17 @@ addTerms base terms = "(" ++ base ++ " + " ++ intercalate " + " terms ++ ")"
 
 renderScalarAssert ::
   Ascend.Kernel ->
+  Maybe PrimType ->
   Int ->
   Exp ->
   ErrorMsg Exp ->
   (Loc, [Loc]) ->
   [String]
-renderScalarAssert kernel idx cond (ErrorMsg parts) _locs =
+renderScalarAssert kernel mret idx cond (ErrorMsg parts) _locs =
   ["  if (!(" ++ scalarExp kernel cond ++ ")) {"]
     ++ concatMap onVal (zip [(0 :: Int) ..] [e | ErrorVal _ e <- parts])
     ++ [ "    ((__gm__ int32_t*)failure_flag)[0] = " ++ show idx ++ ";",
-         "    return;",
+         "    " ++ failReturn mret,
          "  }"
        ]
   where
@@ -1399,6 +1416,35 @@ renderScalarAssert kernel idx cond (ErrorMsg parts) _locs =
       [ "    ((__gm__ int64_t*)failure_args)[" ++ show i ++ "] = (int64_t)("
           ++ scalarExp kernel e ++ ");"
       ]
+
+codeFailures :: Code op -> [Ascend.KernelFailure]
+codeFailures = go
+  where
+    go (Assert _ msg (loc, locs)) =
+      [ Ascend.KernelFailure msg $
+          T.unpack $ prettyStacktrace 0 $ map locText (loc : locs)
+      ]
+    go (x :>>: y) = go x ++ go y
+    go (For _ _ c) = go c
+    go (While _ c) = go c
+    go (If _ x y) = go x ++ go y
+    go (OnFailure x y) = go x ++ go y
+    go _ = []
+
+failReturn :: Maybe PrimType -> String
+failReturn Nothing = "return;"
+failReturn (Just pt) = "return " ++ zeroValue pt ++ ";"
+
+zeroValue :: PrimType -> String
+zeroValue (FloatType Float16) = "futhark_half_from_bits(0)"
+zeroValue (FloatType Float32) = "0.0f"
+zeroValue (FloatType Float64) = "0.0"
+zeroValue (IntType Int8) = "((int8_t)0)"
+zeroValue (IntType Int16) = "((int16_t)0)"
+zeroValue (IntType Int32) = "((int32_t)0)"
+zeroValue (IntType Int64) = "((int64_t)0)"
+zeroValue Bool = "((uint8_t)0)"
+zeroValue Unit = "((uint8_t)0)"
 
 scalarExp :: Ascend.Kernel -> Exp -> String
 scalarExp kernel = go
@@ -1646,10 +1692,11 @@ deviceFunName name = "futhark_dev_" ++ zEncodeTextString (prettyText name)
 
 renderDeviceFunction ::
   S.Set Name ->
+  Int ->
   Name ->
   Ascend.FunctionT Ascend.HostOp ->
-  [String]
-renderDeviceFunction deviceFuns name fn =
+  (String, [String], [(Int, Ascend.KernelFailure)])
+renderDeviceFunction deviceFuns base name fn =
   case Ascend.functionOutput fn of
     [Ascend.ScalarParam outv outpt] ->
       let inputs = Ascend.functionInput fn
@@ -1674,29 +1721,52 @@ renderDeviceFunction deviceFuns name fn =
               ++ ["GM_ADDR failure_flag", "GM_ADDR failure_args"]
           bodyLines =
             evalState
-              (renderScalarCode deviceFuns pseudoKernel 0 (Ascend.functionBody fn))
-              0
-       in [ "extern \"C\" __aicore__ inline "
+              ( renderScalarCode
+                  deviceFuns
+                  pseudoKernel
+                  (Just outpt)
+                  0
+                  (Ascend.functionBody fn)
+              )
+              base
+          failures =
+            [ (base + i, failure)
+              | (i, failure) <-
+                  zip [(0 :: Int) ..] $
+                    codeFailures (Ascend.functionBody fn)
+            ]
+          proto =
+            "extern \"C\" __aicore__ inline "
               ++ cType outpt
               ++ " "
               ++ deviceFunName name
               ++ "("
               ++ intercalate ", " params
-              ++ ") {",
-            "  "
-              ++ cType outpt
-              ++ " "
-              ++ localIdent outv
-              ++ ";"
-          ]
-            ++ bodyLines
-            ++ ["  return " ++ localIdent outv ++ ";", "}"]
+              ++ ");"
+          lines =
+            [ "extern \"C\" __aicore__ inline "
+                ++ cType outpt
+                ++ " "
+                ++ deviceFunName name
+                ++ "("
+                ++ intercalate ", " params
+                ++ ") {",
+              "  "
+                ++ cType outpt
+                ++ " "
+                ++ localIdent outv
+                ++ ";"
+            ]
+              ++ bodyLines
+              ++ ["  return " ++ localIdent outv ++ ";", "}"]
+       in (proto, lines, failures)
     _ ->
       compilerLimitationS
         "Ascend backend supports only single scalar-result device functions."
   where
     paramToKArg (Ascend.ScalarParam v pt) = Ascend.ScalarKArg v pt
     paramToKArg (Ascend.MemParam v sp) = Ascend.MemKArg v sp
+
 scalarConvOp :: ConvOp -> String -> String
 scalarConvOp op x = case op of
   ZExt t0 t1 -> "((" ++ cType (IntType t1) ++ ")((" ++ uType t0 ++ ")(" ++ x ++ ")))"

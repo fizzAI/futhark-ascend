@@ -118,13 +118,28 @@ compileProg version prog = do
                           Just fn <- [M.lookup n funs]
                       ]
              in if next == seen then seen else close_calls next
+      helper_results = render_helpers 1000000 (M.toList funs)
+        where
+          render_helpers _ [] = []
+          render_helpers base ((n, fn) : rest)
+            | n `S.member` device_funs =
+                let (proto, lines, failures) =
+                      renderDeviceFunction device_funs base n fn
+                 in (proto, lines, failures)
+                      : render_helpers (base + length failures + 1) rest
+            | otherwise = render_helpers base rest
       device_src =
-        concat
-          [ renderDeviceFunction device_funs n fn
-            | (n, fn) <- M.toList funs,
-              n `S.member` device_funs
-          ]
-      mk_info (name, kernel) = (name, (kernel, compileKernel device_funs kernel))
+        map (\(proto, _, _) -> proto) helper_results
+          ++ concatMap (\(_, lines, _) -> lines) helper_results
+      helper_failures =
+        M.fromList (concatMap (\(_, _, failures) -> failures) helper_results)
+      mk_info (name, kernel) =
+        let plan = compileKernel device_funs kernel
+         in ( name,
+              ( kernel,
+                plan {planFailures = planFailures plan <> helper_failures}
+              )
+            )
       infos = M.fromList $ map mk_info kernels
       asc_source =
         T.unlines $
@@ -215,7 +230,7 @@ failureFunctions infos =
     map (T.pack . failureDef) $
       [ (name, failures)
         | (name, (_, plan)) <- M.toList infos,
-          let failures = planFailures plan,
+          let failures = M.toList (planFailures plan),
           not (null failures)
       ]
 
@@ -223,14 +238,14 @@ failureFunName :: Name -> String
 failureFunName name =
   "futhark_ascend_failure_" ++ T.unpack (zEncodeText $ prettyText name)
 
-failureDef :: (Name, [Imp.KernelFailure]) -> String
+failureDef :: (Name, [(Int, Imp.KernelFailure)]) -> String
 failureDef (name, failures) =
   unlines $
     [ "static char* " ++ failureFunName name ++ "(int failure_idx, int64_t args[]) {",
       "  (void)args;",
       "  switch (failure_idx) {"
     ]
-      ++ concatMap failureCase (zip [(0 :: Int) ..] failures)
+      ++ concatMap failureCase failures
       ++ [ "    default: return strdup(\"Unknown Ascend kernel failure.\\n\");",
            "  }",
            "}"
@@ -298,7 +313,7 @@ callKernel infos (Imp.LaunchKernel kernel) = do
           ++ arg_exps
   failure_label <- GC.failureJump
   let failure_check =
-        if null (planFailures plan)
+        if M.null (planFailures plan)
           then [C.cstm|;|]
           else
             let failfun = C.toIdent (failureFunName name) noLoc
