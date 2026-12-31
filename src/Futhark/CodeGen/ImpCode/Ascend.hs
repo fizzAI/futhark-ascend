@@ -6,7 +6,7 @@ module Futhark.CodeGen.ImpCode.Ascend
     KernelArg (..),
     KernelFailure (..),
     KernelKind (..),
-    KernelOp (..),
+    KernelOp,
     module Futhark.CodeGen.ImpCode,
     module Futhark.IR.GPU.Sizes,
   )
@@ -29,7 +29,7 @@ data Program = Program
 -- side launch call.
 data KernelArg
   = ScalarKArg VName PrimType
-  | MemKArg VName Space
+  | MemKArg VName
   deriving (Eq, Ord, Show)
 
 -- | Operations that may occur in a kernel body.  Ascend kernels only
@@ -92,7 +92,7 @@ instance Pretty KernelOp where
 
 instance Pretty KernelArg where
   pretty (ScalarKArg v pt) = pretty pt <+> pretty v
-  pretty (MemKArg v sp) = "mem" <> pretty sp <+> pretty v
+  pretty (MemKArg v) = "mem" <+> pretty v
 
 instance Pretty Kernel where
   pretty kernel =
@@ -133,7 +133,7 @@ instance FreeIn KernelOp where
 
 instance FreeIn KernelArg where
   freeIn' (ScalarKArg v _) = freeIn' v
-  freeIn' (MemKArg v _) = freeIn' v
+  freeIn' (MemKArg v) = freeIn' v
 
 instance FreeIn Kernel where
   freeIn' kernel =

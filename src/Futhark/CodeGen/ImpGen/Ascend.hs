@@ -510,7 +510,7 @@ kernelArgsFor body flat = do
           pure $ Ascend.ScalarKArg v pt
         MemVar _ (MemEntry space)
           | space == Space "device" ->
-              pure $ Ascend.MemKArg v space
+              pure $ Ascend.MemKArg v
           | otherwise ->
               compilerLimitationS $
                 "Ascend kernel uses memory in unsupported space "

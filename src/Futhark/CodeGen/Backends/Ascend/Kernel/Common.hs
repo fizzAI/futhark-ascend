@@ -68,7 +68,7 @@ argParamName (Ascend.MemKArg {}) i = "mem" ++ show i
 wrapperParamType :: Ascend.KernelArg -> String
 wrapperParamType (Ascend.ScalarKArg _ (FloatType Float16)) = "float"
 wrapperParamType (Ascend.ScalarKArg _ pt) = cType pt
-wrapperParamType (Ascend.MemKArg _ _) = "void*"
+wrapperParamType (Ascend.MemKArg _) = "void*"
 
 zEncodeTextString :: T.Text -> String
 zEncodeTextString = T.unpack . zEncodeText
@@ -93,11 +93,11 @@ scalarArgMap kernel =
       | (i, Ascend.ScalarKArg v pt) <- zip [0 ..] (Ascend.kernelArgs kernel)
     ]
 
-memArgMap :: Ascend.Kernel -> M.Map VName (Int, Space)
+memArgMap :: Ascend.Kernel -> M.Map VName Int
 memArgMap kernel =
   M.fromList
-    [ (v, (i, space))
-      | (i, Ascend.MemKArg v space) <- zip [0 ..] (Ascend.kernelArgs kernel)
+    [ (v, i)
+      | (i, Ascend.MemKArg v) <- zip [0 ..] (Ascend.kernelArgs kernel)
     ]
 
 elementFlat :: Ascend.Kernel -> Maybe VName

@@ -268,7 +268,7 @@ callKernel infos has_failures (Imp.LaunchKernel kernel) = do
   arg_exps <-
     forM (Imp.kernelArgs kernel) $ \arg -> case arg of
       Imp.ScalarKArg v pt -> GC.compileExp $ Imp.var v pt
-      Imp.MemKArg v space -> GC.rawMem v space
+      Imp.MemKArg v -> GC.rawMem v (Space "device")
   n_id <- newVName "ascend_n"
   tile_id <- newVName "ascend_tile_len"
   blocks_id <- newVName "ascend_blocks"

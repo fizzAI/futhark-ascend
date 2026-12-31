@@ -134,7 +134,7 @@ varIdent :: Ascend.Kernel -> VName -> String
 varIdent kernel v
   | Just flat <- elementFlat kernel, v == flat = "flat_i"
   | Just (i, _) <- M.lookup v (scalarArgMap kernel) = "arg" ++ show i
-  | Just (i, _) <- M.lookup v (memArgMap kernel) = "mem" ++ show i
+  | Just i <- M.lookup v (memArgMap kernel) = "mem" ++ show i
   | otherwise = localIdent v
 
 planVectorKernel :: Ascend.Kernel -> Either String VectorPlan
@@ -293,7 +293,7 @@ processRead kernel flat dst mem off pt space = do
       "Ascend backend initially supports only f32 array reads, not "
         ++ T.unpack (prettyText pt)
   mem_idx <- case M.lookup mem (memArgMap kernel) of
-    Just (i, _) -> pure i
+    Just i -> pure i
     Nothing ->
       limitation $
         "Ascend backend read from non-argument memory " ++ T.unpack (prettyText mem)
@@ -334,7 +334,7 @@ processWrite kernel flat mem off pt space e = do
       "Ascend backend initially supports only f32 array writes, not "
         ++ T.unpack (prettyText pt)
   mem_idx <- case M.lookup mem (memArgMap kernel) of
-    Just (i, _) -> pure i
+    Just i -> pure i
     Nothing ->
       limitation $
         "Ascend backend write to non-argument memory " ++ T.unpack (prettyText mem)

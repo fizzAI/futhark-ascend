@@ -38,7 +38,7 @@ import Language.Futhark.Primitive
 
 data ScalarContext = ScalarContext
   { scScalarArgs :: M.Map VName (Int, PrimType),
-    scMemArgs :: M.Map VName (Int, Space),
+    scMemArgs :: M.Map VName Int,
     scFlat :: Maybe VName
   }
 
@@ -61,8 +61,8 @@ functionContext fn =
               ],
           scMemArgs =
             M.fromList
-              [ (v, (i, sp))
-                | (i, Ascend.MemParam v sp) <- zip [0 ..] inputs
+              [ (v, i)
+                | (i, Ascend.MemParam v _) <- zip [0 ..] inputs
               ],
           scFlat = Nothing
         }
@@ -75,7 +75,7 @@ scalarName ctx v
 
 memName :: ScalarContext -> VName -> String
 memName ctx v
-  | Just (i, _) <- M.lookup v (scMemArgs ctx) = "mem" ++ show i
+  | Just i <- M.lookup v (scMemArgs ctx) = "mem" ++ show i
   | otherwise = localIdent v
 
 data ScalarState = ScalarState
@@ -725,5 +725,5 @@ renderDeviceFunction deviceFuns base name fn =
     isScalar (Ascend.ScalarParam {}) = True
     isScalar (Ascend.MemParam {}) = False
     paramToKArg (Ascend.ScalarParam v pt) = Ascend.ScalarKArg v pt
-    paramToKArg (Ascend.MemParam v sp) = Ascend.MemKArg v sp
+    paramToKArg (Ascend.MemParam v _) = Ascend.MemKArg v
 
