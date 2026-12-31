@@ -91,7 +91,7 @@ test-interpret-gpu:
 
 # Compile and run focused tests with the experimental Ascend backend.
 test-ascend:
-	cabal run -- futhark test tests -c --backend=ascend tests/saxpy.fut tests/ascend
+	cabal run -- futhark test -c --backend=ascend tests/saxpy.fut tests/ascend
 
 # Compile and run all programs with the 'cuda' backend.
 test-cuda:
