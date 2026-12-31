@@ -321,6 +321,56 @@ static int ascend_memcpy_d2h(struct futhark_context *ctx,
   return FUTHARK_SUCCESS;
 }
 
+static int ascend_copy_lmad_host(struct futhark_context *ctx,
+                                 int to_device,
+                                 int32_t elem_size,
+                                 void *host, int64_t hoff,
+                                 void *dev, int64_t doff,
+                                 int32_t rank,
+                                 const int64_t *shape,
+                                 const int64_t *devstrides,
+                                 const int64_t *hoststrides) {
+  if (rank <= 0 || elem_size <= 0) {
+    return FUTHARK_SUCCESS;
+  }
+  int64_t total = 1;
+  for (int32_t i = 0; i < rank; i++) {
+    total *= shape[i];
+  }
+  if (total <= 0) {
+    return FUTHARK_SUCCESS;
+  }
+  ASCEND_SUCCEED_OR_RETURN(ascend_set_context(ctx));
+  for (int64_t idx = 0; idx < total; idx++) {
+    int64_t rem = idx;
+    int64_t hi = hoff;
+    int64_t di = doff;
+    for (int32_t k = rank - 1; k >= 0; k--) {
+      int64_t c = rem % shape[k];
+      rem /= shape[k];
+      hi += c * hoststrides[k];
+      di += c * devstrides[k];
+    }
+    if (to_device) {
+      ASCEND_SUCCEED_OR_RETURN(
+          aclrtMemcpyAsync((unsigned char *)dev + di * elem_size,
+                           (size_t)elem_size,
+                           (const unsigned char *)host + hi * elem_size,
+                           (size_t)elem_size, ACL_MEMCPY_HOST_TO_DEVICE,
+                           ctx->stream));
+    } else {
+      ASCEND_SUCCEED_OR_RETURN(
+          aclrtMemcpyAsync((unsigned char *)host + hi * elem_size,
+                           (size_t)elem_size,
+                           (const unsigned char *)dev + di * elem_size,
+                           (size_t)elem_size, ACL_MEMCPY_DEVICE_TO_HOST,
+                           ctx->stream));
+    }
+  }
+  ASCEND_SUCCEED_OR_RETURN(aclrtSynchronizeStream(ctx->stream));
+  return FUTHARK_SUCCESS;
+}
+
 static int ascend_scalar_to_device(struct futhark_context *ctx,
                                    const char *provenance,
                                    void *dst, size_t offset,

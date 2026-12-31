@@ -176,8 +176,8 @@ compileProg version prog = do
           GC.opsCopies =
             M.fromList
               [ ((Space "device", Space "device"), copyDeviceBulk),
-                ((Space "device", DefaultSpace), copyDeviceToHostBulk),
-                ((DefaultSpace, Space "device"), copyHostToDeviceBulk)
+                ((Space "device", DefaultSpace), copyHostToDeviceBulk),
+                ((DefaultSpace, Space "device"), copyDeviceToHostBulk)
               ]
               <> GC.opsCopies GC.defaultOperations,
           GC.opsFatMemory = True
@@ -478,6 +478,17 @@ copyBulk is_device desc fun _sync t shape dst (Count dstoff, dststrides) src (Co
             if (err != 0) { $stm:failure } }
         |]
       pad n xs = xs ++ replicate (n - length xs) [C.cexp|0|]
+      to_device = fun == "ascend_memcpy_h2d"
+      to_device_int :: Int
+      to_device_int = if to_device then 1 else 0
+      (host_ptr, host_off, host_strides) =
+        if to_device
+          then (src, srcoff, [C.cexp|copy_src_strides|])
+          else (dst, dstoff, [C.cexp|copy_dst_strides|])
+      (dev_ptr, dev_off, dev_strides) =
+        if to_device
+          then (dst, dstoff, [C.cexp|copy_dst_strides|])
+          else (src, srcoff, [C.cexp|copy_src_strides|])
   if r == 0
     then GC.stm call
     else do
@@ -519,11 +530,20 @@ copyBulk is_device desc fun _sync t shape dst (Count dstoff, dststrides) src (Co
                 typename int64_t copy_shape[$int:r] = { $inits:shape_inits };
                 typename int64_t copy_dst_strides[$int:r] = { $inits:dst_inits };
                 typename int64_t copy_src_strides[$int:r] = { $inits:src_inits };
-                if (!lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
-                  set_error(ctx, msgprintf("Ascend backend does not yet support strided %s copies.\n", $string:desc));
+                if (lmad_memcpyable($int:r, copy_dst_strides, copy_src_strides, copy_shape)) {
+                  $stm:call
+                } else if ($int:r <= 8) {
+                  err = ascend_copy_lmad_host(
+                    ctx, $int:to_device_int, $int:pbytes,
+                    $exp:host_ptr, $exp:host_off,
+                    $exp:dev_ptr, $exp:dev_off,
+                    $int:r, copy_shape,
+                    $exp:dev_strides, $exp:host_strides);
+                  if (err != 0) { $stm:failure }
+                } else {
+                  set_error(ctx, msgprintf("Ascend backend does not support %s copy rank > 8.\n", $string:desc));
                   err = 1;
-                  $stm:failure;
+                  $stm:failure
                 }
-                $stm:call
               }
             |]
