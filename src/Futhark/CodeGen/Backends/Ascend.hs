@@ -22,8 +22,6 @@ import Futhark.CodeGen.ImpCode.Ascend qualified as Imp
 import Futhark.CodeGen.ImpGen.Ascend qualified as ImpGen
 import Futhark.CodeGen.RTS.C (backendsAscendH, backendsAscendPreludeH)
 import Futhark.Error
-import Futhark.Util (zEncodeText)
-import Futhark.Util.Pretty (prettyString, prettyText)
 import Futhark.IR.GPUMem
 import Futhark.MonadFreshNames
 import Language.C.Quote.OpenCL qualified as C
@@ -118,36 +116,44 @@ compileProg version prog = do
                           Just fn <- [M.lookup n funs]
                       ]
              in if next == seen then seen else close_calls next
-      helper_results = render_helpers 1000000 (M.toList funs)
+      (helper_results, after_helpers) =
+        render_helpers device_funs (M.toList funs) 0
         where
-          render_helpers _ [] = []
-          render_helpers base ((n, fn) : rest)
-            | n `S.member` device_funs =
-                let (proto, lines, failures) =
-                      renderDeviceFunction device_funs base n fn
-                 in (proto, lines, failures)
-                      : render_helpers (base + length failures + 1) rest
-            | otherwise = render_helpers base rest
+          render_helpers _ [] base = ([], base)
+          render_helpers funs' ((n, fn) : rest) base
+            | n `S.member` funs' =
+                let (proto, def_lines, failures) =
+                      renderDeviceFunction funs' base n fn
+                    (more, end) =
+                      render_helpers funs' rest (base + length failures)
+                 in ((proto, def_lines, failures) : more, end)
+            | otherwise = render_helpers funs' rest base
+      helper_failures = concatMap (\(_, _, fs) -> fs) helper_results
+      (infos, kernel_failures) = render_kernels kernels after_helpers
+        where
+          render_kernels [] _ = (M.empty, [])
+          render_kernels ((name, kernel) : rest) base =
+            let plan = compileKernel device_funs base kernel
+                (rest_infos, rest_failures) =
+                  render_kernels rest (base + length (planFailures plan))
+             in ( M.insert name (kernel, plan) rest_infos,
+                  planFailures plan ++ rest_failures
+                )
+      all_failures = M.fromList (helper_failures ++ kernel_failures)
+      failure_text = failureDef all_failures
+      has_failures = not (M.null all_failures)
       device_src =
         map (\(proto, _, _) -> proto) helper_results
-          ++ concatMap (\(_, lines, _) -> lines) helper_results
-      helper_failures =
-        M.fromList (concatMap (\(_, _, failures) -> failures) helper_results)
-      mk_info (name, kernel) =
-        let plan = compileKernel device_funs kernel
-         in ( name,
-              ( kernel,
-                plan {planFailures = planFailures plan <> helper_failures}
-              )
-            )
-      infos = M.fromList $ map mk_info kernels
+          ++ concatMap (\(_, def_lines, _) -> def_lines) helper_results
       asc_source =
         T.unlines $
           [ "#include \"kernel_operator.h\"",
             "",
-            "using namespace AscendC;"
+            "using namespace AscendC;",
+            "",
+            backendsAscendPreludeH,
+            ""
           ]
-            ++ [backendsAscendPreludeH]
             ++ [T.pack copyKernelSource]
             ++ map T.pack device_src
             ++ map (planSource . snd) (M.elems infos)
@@ -155,18 +161,18 @@ compileProg version prog = do
     GC.compileProg
       "ascend"
       version
-      (operations infos)
-      (mkBoilerplate infos)
+      (operations infos has_failures)
+      (mkBoilerplate infos failure_text)
       ""
       (Space "device", [Space "device", DefaultSpace])
       cliOptions
       host_defs
   pure (ws, cparts, asc_source)
   where
-    operations :: M.Map Name KernelInfo -> GC.Operations Imp.HostOp ()
-    operations kernel_infos =
+    operations :: M.Map Name KernelInfo -> Bool -> GC.Operations Imp.HostOp ()
+    operations kernel_infos has_failures =
       GC.defaultOperations
-        { GC.opsCompiler = callKernel kernel_infos,
+        { GC.opsCompiler = callKernel kernel_infos has_failures,
           GC.opsMemoryType = deviceMemoryType,
           GC.opsWriteScalar = writeScalarAscend,
           GC.opsReadScalar = readScalarAscend,
@@ -187,35 +193,15 @@ type KernelInfo = (Imp.Kernel, KernelPlan)
 
 mkBoilerplate ::
   M.Map Name KernelInfo ->
+  T.Text ->
   GC.CompilerM Imp.HostOp () ()
-mkBoilerplate infos = do
+mkBoilerplate infos failure_text = do
   let protos =
         unlines
-          [ "extern int "
-              ++ T.unpack (wrapperName name)
-              ++ "("
-              ++ params
-              ++ ");"
-            | (name, (kernel, _)) <- M.toList infos,
-              let kargs = zip [0 ..] (Imp.kernelArgs kernel),
-              let params =
-                    intercalate
-                      ", "
-                      ( [ "void* stream",
-                          "uint32_t blocks",
-                          "int64_t n",
-                          "int64_t tile_len",
-                          "void* failure_flag",
-                          "void* failure_args"
-                        ]
-                          ++ [ wrapperParamType arg
-                                 ++ " "
-                                 ++ wrapperParamName i arg
-                               | (i, arg) <- kargs
-                             ]
-                      )
+          [ launchWrapperPrototype name kernel
+            | (name, (kernel, _)) <- M.toList infos
           ]
-      prototype_text = protos ++ T.unpack (failureFunctions infos)
+      prototype_text = protos ++ T.unpack failure_text
       runtime_text = T.unpack backendsAscendH
   mapM_ GC.earlyDecl [C.cunit|$esc:runtime_text
                                 $esc:prototype_text|]
@@ -224,32 +210,24 @@ mkBoilerplate infos = do
     GC.InitDecl
     [C.cedecl|void futhark_context_config_set_device(struct futhark_context_config *cfg, const char* s);|]
 
-failureFunctions :: M.Map Name KernelInfo -> T.Text
-failureFunctions infos =
-  T.unlines $
-    map (T.pack . failureDef) $
-      [ (name, failures)
-        | (name, (_, plan)) <- M.toList infos,
-          let failures = M.toList (planFailures plan),
-          not (null failures)
-      ]
+failureFunctionName :: String
+failureFunctionName = "futhark_ascend_failure"
 
-failureFunName :: Name -> String
-failureFunName name =
-  "futhark_ascend_failure_" ++ T.unpack (zEncodeText $ prettyText name)
-
-failureDef :: (Name, [(Int, Imp.KernelFailure)]) -> String
-failureDef (name, failures) =
-  unlines $
-    [ "static char* " ++ failureFunName name ++ "(int failure_idx, int64_t args[]) {",
-      "  (void)args;",
-      "  switch (failure_idx) {"
-    ]
-      ++ concatMap failureCase failures
-      ++ [ "    default: return strdup(\"Unknown Ascend kernel failure.\\n\");",
-           "  }",
-           "}"
-         ]
+failureDef :: M.Map Int Imp.KernelFailure -> T.Text
+failureDef failures
+  | M.null failures = ""
+  | otherwise =
+      T.unlines $
+        map T.pack $
+          [ "static char* " ++ failureFunctionName ++ "(int failure_idx, int64_t args[]) {",
+            "  (void)args;",
+            "  switch (failure_idx) {"
+          ]
+            ++ concatMap failureCase (M.toList failures)
+            ++ [ "    default: return strdup(\"Unknown Ascend kernel failure.\\n\");",
+                 "  }",
+                 "}"
+               ]
   where
     failureCase (i, Imp.KernelFailure (ErrorMsg parts) backtrace) =
       let (fmt, args) = renderErrorParts parts
@@ -280,8 +258,8 @@ failureDef (name, failures) =
         esc '\t' = "\\t"
         esc c = [c]
 
-callKernel :: M.Map Name KernelInfo -> GC.OpCompiler Imp.HostOp ()
-callKernel infos (Imp.LaunchKernel kernel) = do
+callKernel :: M.Map Name KernelInfo -> Bool -> GC.OpCompiler Imp.HostOp ()
+callKernel infos has_failures (Imp.LaunchKernel kernel) = do
   let name = Imp.kernelName kernel
   (_, plan) <- case M.lookup name infos of
     Just x -> pure x
@@ -300,8 +278,6 @@ callKernel infos (Imp.LaunchKernel kernel) = do
       tile = C.toIdent tile_id noLoc
       blocks = C.toIdent blocks_id noLoc
       wname = C.toIdent (T.unpack (wrapperName name)) noLoc
-      bytes_per_elem = max 1 (planUBBytesPerElem plan)
-      align = planTileAlign plan
       call_args =
         [ [C.cexp|ctx->stream|],
           [C.cexp|$id:blocks|],
@@ -313,41 +289,53 @@ callKernel infos (Imp.LaunchKernel kernel) = do
           ++ arg_exps
   failure_label <- GC.failureJump
   let failure_check =
-        if M.null (planFailures plan)
-          then [C.cstm|;|]
-          else
-            let failfun = C.toIdent (failureFunName name) noLoc
-             in [C.cstm|
-                  {
-                    typename int32_t ascend_fail_idx = -1;
-                    typename int64_t ascend_fail_args[256];
-                    if (ascend_failure_read(ctx, &ascend_fail_idx, ascend_fail_args) != 0) {
-                      err = 1;
-                      $stm:failure_label;
-                    }
-                    if (ascend_fail_idx >= 0) {
-                      set_error(ctx, $id:failfun(ascend_fail_idx, ascend_fail_args));
-                      err = FUTHARK_PROGRAM_ERROR;
-                      $stm:failure_label;
-                    }
-                  }
-                |]
+        if has_failures
+          then
+            [C.cstm|
+              {
+                typename int32_t ascend_fail_idx = -1;
+                typename int64_t ascend_fail_args[FUTHARK_ASCEND_FAILURE_ARGS];
+                if (ascend_failure_read(ctx, &ascend_fail_idx, ascend_fail_args) != 0) {
+                  err = 1;
+                  $stm:failure_label;
+                }
+                if (ascend_fail_idx >= 0) {
+                  set_error(ctx, futhark_ascend_failure(ascend_fail_idx, ascend_fail_args));
+                  err = FUTHARK_PROGRAM_ERROR;
+                  $stm:failure_label;
+                }
+              }
+            |]
+          else [C.cstm|;|]
+      setup = case planStrategy plan of
+        VectorStrategy
+          { strategyUBBytesPerElem = bytes_per_elem,
+            strategyTileAlign = align
+          } ->
+            [C.citems|
+              typename int64_t $id:tile = (typename int64_t)(ctx->max_ub_bytes / $int:(max 1 bytes_per_elem));
+              $id:tile = ($id:tile / $int:align) * $int:align;
+              if ($id:tile < $int:align) {
+                set_error(ctx, strdup("Ascend kernel has insufficient UB space for a single tile.\n"));
+                err = 1;
+                $stm:failure_label;
+              }
+              typename int64_t num_tiles = ($id:n + $id:tile - 1) / $id:tile;
+              typename uint32_t $id:blocks = (typename uint32_t)(num_tiles < (typename int64_t)ctx->max_vector_cores
+                                                 ? num_tiles
+                                                 : (typename int64_t)ctx->max_vector_cores);
+            |]
+        ScalarStrategy ->
+          [C.citems|
+            typename int64_t $id:tile = 0;
+            typename uint32_t $id:blocks = 1;
+          |]
   GC.stm
     [C.cstm|
       {
         typename int64_t $id:n = $exp:extent;
         if ($id:n > 0) {
-          typename int64_t $id:tile = (typename int64_t)(ctx->max_ub_bytes / $int:bytes_per_elem);
-          $id:tile = ($id:tile / $int:align) * $int:align;
-          if ($id:tile < $int:align) {
-            set_error(ctx, strdup("Ascend kernel has insufficient UB space for a single tile.\n"));
-            err = 1;
-            $stm:failure_label;
-          }
-          typename int64_t num_tiles = ($id:n + $id:tile - 1) / $id:tile;
-          typename uint32_t $id:blocks = (typename uint32_t)(num_tiles < (typename int64_t)ctx->max_vector_cores
-                                             ? num_tiles
-                                             : (typename int64_t)ctx->max_vector_cores);
+          $items:setup
           err = $id:wname($args:call_args);
           if (err != 0) {
             $stm:failure_label;
@@ -360,15 +348,15 @@ callKernel infos (Imp.LaunchKernel kernel) = do
         }
       }
     |]
-callKernel _ (Imp.GetSize v key _) =
+callKernel _ _ (Imp.GetSize v key _) =
   GC.stm
     [C.cstm|$id:v = ctx->cfg->tuning_params[tuning_param_indexes.$id:key].val;|]
-callKernel _ (Imp.CmpSizeLe v key _ x) = do
+callKernel _ _ (Imp.CmpSizeLe v key _ x) = do
   x' <- GC.compileExp x
   GC.stm [C.cstm|$id:v = ctx->cfg->tuning_params[tuning_param_indexes.$id:key].val <= $exp:x';|]
-callKernel _ (Imp.GetSizeMax v size_class) =
+callKernel _ _ (Imp.GetSizeMax v size_class) =
   GC.stm [C.cstm|$id:v = $exp:(maxSizeExpression size_class);|]
-callKernel _ (Imp.GetBookkeeping _ _) =
+callKernel _ _ (Imp.GetBookkeeping _ _) =
   compilerLimitationS
     "Ascend backend does not yet support bookkeeping buffers."
 

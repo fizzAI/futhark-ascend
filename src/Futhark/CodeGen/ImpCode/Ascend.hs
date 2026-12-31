@@ -32,10 +32,9 @@ data KernelArg
   | MemKArg VName Space
   deriving (Eq, Ord, Show)
 
--- | Operations that may occur in a kernel body.  The current subset
--- only needs ordinary imperative statements (reads, writes, and
--- scalar expressions), so there are no extra operations yet.
-data KernelOp = KernelOp
+-- | Operations that may occur in a kernel body.  Ascend kernels only
+-- use ordinary imperative statements, so there are no extra operations.
+data KernelOp
   deriving (Eq, Ord, Show)
 
 -- | Information about a possible runtime failure in a kernel.
@@ -47,8 +46,9 @@ data KernelFailure = KernelFailure
 
 -- | How the kernel body is executed.
 data KernelKind
-  = -- | The body is executed once for each logical element.
-    ElementKernel
+  = -- | The body is executed once for each logical element, which is
+    -- held in the given variable.
+    ElementKernel VName
   | -- | The body contains its own loops and is executed once.
     BatchKernel
   deriving (Eq, Ord, Show)
@@ -62,11 +62,8 @@ data Kernel = Kernel
     -- | Number of logical elements, as an expression over host
     -- variables.
     kernelElements :: TExp Int64,
-    -- | The variable holding the flat logical index inside the body.
-    kernelFlat :: VName,
     -- | Captured arguments, in launch order.
     kernelArgs :: [KernelArg],
-    kernelFailures :: [KernelFailure],
     kernelBody :: Code KernelOp
   }
   deriving (Show)
@@ -81,7 +78,7 @@ data HostOp
   deriving (Show)
 
 instance Pretty KernelKind where
-  pretty ElementKernel = "element"
+  pretty (ElementKernel flat) = "element" <+> pretty flat
   pretty BatchKernel = "batch"
 
 instance Pretty Program where
@@ -91,7 +88,7 @@ instance Pretty Program where
       </> pretty host
 
 instance Pretty KernelOp where
-  pretty KernelOp = "kernel_op"
+  pretty x = case x of {}
 
 instance Pretty KernelArg where
   pretty (ScalarKArg v pt) = pretty pt <+> pretty v
@@ -106,8 +103,6 @@ instance Pretty Kernel where
             <+> pretty (kernelKind kernel)
             </> "n"
             <+> braces (pretty (kernelElements kernel))
-            </> "flat"
-            <+> pretty (kernelFlat kernel)
             </> "args"
             <+> braces (stack $ map pretty (kernelArgs kernel))
             </> "body"
@@ -134,7 +129,7 @@ instance Pretty HostOp where
     pretty dest <+> "<-" <+> pretty (show b)
 
 instance FreeIn KernelOp where
-  freeIn' KernelOp = mempty
+  freeIn' x = case x of {}
 
 instance FreeIn KernelArg where
   freeIn' (ScalarKArg v _) = freeIn' v

@@ -8,7 +8,6 @@ where
 
 import Control.Monad
 import Data.Map.Strict qualified as M
-import Data.Text qualified as T
 import Futhark.CodeGen.ImpCode qualified as Imp
 import Futhark.CodeGen.ImpCode.Ascend qualified as Ascend
 import Futhark.CodeGen.ImpGen hiding (compileProg)
@@ -93,6 +92,28 @@ expCompiler dest@(Pat [pe]) (BasicOp (Replicate shape se))
         _ -> defCompileExp dest (BasicOp (Replicate shape se))
 expCompiler dest e = defCompileExp dest e
 
+emitKernel ::
+  String ->
+  Ascend.KernelKind ->
+  Imp.TExp Int64 ->
+  VName ->
+  ImpM GPUMem () Ascend.KernelOp () ->
+  ImpM GPUMem () Ascend.HostOp ()
+emitKernel prefix kind elements flat action = do
+  kernel_name <-
+    nameForFun $
+      nameFromString (prefix ++ "_" ++ show (baseTag flat))
+  body <- subImpM_ () threadOperations action
+  args <- kernelArgsFor body flat
+  emit . Imp.Op . Ascend.LaunchKernel $
+    Ascend.Kernel
+      { Ascend.kernelName = kernel_name,
+        Ascend.kernelKind = kind,
+        Ascend.kernelElements = elements,
+        Ascend.kernelArgs = args,
+        Ascend.kernelBody = body
+      }
+
 emitElementKernel ::
   String ->
   [SubExp] ->
@@ -100,25 +121,10 @@ emitElementKernel ::
   ImpM GPUMem () Ascend.HostOp ()
 emitElementKernel prefix dims action = do
   flat <- newVName "flat"
-  kernel_name <-
-    nameForFun $
-      nameFromString (prefix ++ "_" ++ show (baseTag flat))
-  body <-
-    subImpM_ () threadOperations $ do
-      dPrim_ flat int64
-      action flat
-  args <- kernelArgsFor body flat
   let elements = product (map Imp.pe64 dims)
-  emit . Imp.Op . Ascend.LaunchKernel $
-    Ascend.Kernel
-      { Ascend.kernelName = kernel_name,
-        Ascend.kernelKind = Ascend.ElementKernel,
-        Ascend.kernelElements = elements,
-        Ascend.kernelFlat = flat,
-        Ascend.kernelArgs = args,
-        Ascend.kernelFailures = collectKernelFailures body,
-        Ascend.kernelBody = body
-      }
+  emitKernel prefix (Ascend.ElementKernel flat) elements flat $ do
+    dPrim_ flat int64
+    action flat
 
 opCompiler ::
   Pat LetDecMem ->
@@ -189,25 +195,16 @@ sizeClassWithEntryPoint _ size_class = size_class
 
 emitBatchKernel ::
   String ->
-  (VName -> ImpM GPUMem () Ascend.KernelOp ()) ->
+  ImpM GPUMem () Ascend.KernelOp () ->
   ImpM GPUMem () Ascend.HostOp ()
 emitBatchKernel prefix action = do
   flat <- newVName "flat"
-  kernel_name <-
-    nameForFun $
-      nameFromString (prefix ++ "_" ++ show (baseTag flat))
-  body <- subImpM_ () threadOperations $ action flat
-  args <- kernelArgsFor body flat
-  emit . Imp.Op . Ascend.LaunchKernel $
-    Ascend.Kernel
-      { Ascend.kernelName = kernel_name,
-        Ascend.kernelKind = Ascend.BatchKernel,
-        Ascend.kernelElements = Imp.TPrimExp (Imp.ValueExp (Imp.IntValue (Imp.Int64Value 1))),
-        Ascend.kernelFlat = flat,
-        Ascend.kernelArgs = args,
-        Ascend.kernelFailures = collectKernelFailures body,
-        Ascend.kernelBody = body
-      }
+  emitKernel
+    prefix
+    Ascend.BatchKernel
+    (Imp.TPrimExp (Imp.ValueExp (Imp.IntValue (Imp.Int64Value 1))))
+    flat
+    action
 
 withLoop ::
   VName ->
@@ -239,41 +236,24 @@ compileSegMap pat lvl space _kbody
   | not (threadLevel lvl) =
       compilerLimitationS
         "The Ascend backend initially supports only thread-level maps."
-  | otherwise = compile
-  where
-    compile = do
+  | otherwise = do
       let flat = segFlat space
           dims = map snd (unSegSpace space)
           index_vars = map fst (unSegSpace space)
-      kernel_name <-
-        nameForFun $
-          nameFromString ("ascend_segmap_" <> show (baseTag flat))
-      body <-
-        subImpM_ () threadOperations $ do
-          dPrim_ flat int64
-          case zip index_vars dims of
-            [(idx, _n)] -> dPrimV_ idx (Imp.le64 flat)
-            _ ->
-              dIndexSpace
-                (zip index_vars (map (Imp.pe64 . snd) $ unSegSpace space))
-                (Imp.le64 flat)
-          compileStms mempty (bodyStms _kbody) $
-            zipWithM_
-              (compileResult space)
-              (patElems pat)
-              (bodyResult _kbody)
-      args <- kernelArgsFor body flat
-      let elements = product (map Imp.pe64 dims)
-      emit . Imp.Op . Ascend.LaunchKernel $
-        Ascend.Kernel
-          { Ascend.kernelName = kernel_name,
-            Ascend.kernelKind = Ascend.ElementKernel,
-            Ascend.kernelElements = elements,
-            Ascend.kernelFlat = flat,
-            Ascend.kernelArgs = args,
-            Ascend.kernelFailures = collectKernelFailures body,
-            Ascend.kernelBody = body
-          }
+          elements = product (map Imp.pe64 dims)
+      emitKernel "ascend_segmap" (Ascend.ElementKernel flat) elements flat $ do
+        dPrim_ flat int64
+        case zip index_vars dims of
+          [(idx, _n)] -> dPrimV_ idx (Imp.le64 flat)
+          _ ->
+            dIndexSpace
+              (zip index_vars (map (Imp.pe64 . snd) $ unSegSpace space))
+              (Imp.le64 flat)
+        compileStms mempty (bodyStms _kbody) $
+          zipWithM_
+            (compileResult space)
+            (patElems pat)
+            (bodyResult _kbody)
 
 compileResult ::
   SegSpace ->
@@ -300,30 +280,27 @@ compileSegRed pat lvl space reds kbody
       compilerLimitationS "The Ascend backend supports only thread-level reductions."
   | null (unSegSpace space) =
       compilerLimitationS "The Ascend backend encountered an empty reduction space."
-  | any nonPrimOp reds || any ((> 0) . shapeRank . segBinOpShape) reds =
-      compileSegRedArray pat space reds kbody
-  | otherwise = emitBatchKernel "segred" $ \_ -> do
+  | otherwise = emitBatchKernel "segred" $ do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
-      op_accs <- forM reds $ \op ->
-        forM (zip (segBinOpNeutral op) (lambdaReturnType (segBinOpLambda op))) $ \(ne, ty) ->
-          case ty of
-            Prim pt -> do
-              v <- dPrimS "red_acc" pt
-              pure (v, ne)
-            _ ->
-              compilerLimitationS "The Ascend backend supports only primitive reduction results."
-      let all_accs = concat op_accs
-          dims = unSegSpace space
+      forM_ reds $ \op ->
+        dLParams (lambdaParams (segBinOpLambda op))
+      let dims = unSegSpace space
           outer_dims = init dims
           (red_idx, red_bound) = last dims
           nreds = segBinOpResults reds
           dest_pes = take nreds (patElems pat)
           mapout_pes = drop nreds (patElems pat)
-          full_is = map (Imp.le64 . fst) (unSegSpace space)
+          dest_chunks = segBinOpChunks reds dest_pes
+          full_is = map (Imp.le64 . fst) dims
           outer_is = map (Imp.le64 . fst) outer_dims
       withLoops outer_dims $ do
-        forM_ all_accs $ \(v, ne) -> copyDWIM v [] ne []
+        forM_ reds $ \op -> do
+          let lam = segBinOpLambda op
+              ncomp = length (segBinOpNeutral op)
+              x_params = take ncomp (lambdaParams lam)
+          forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
+            copyDWIM (paramName p) [] ne []
         withLoop red_idx red_bound $ do
           compileStms mempty (bodyStms kbody) $ do
             let all_res = map kernelResultSubExp (bodyResult kbody)
@@ -331,82 +308,26 @@ compileSegRed pat lvl space reds kbody
                 res_chunks = segBinOpChunks reds red_res
             forM_ (zip mapout_pes map_res) $ \(pe, se) ->
               copyDWIMFix (patElemName pe) full_is se []
-            forM_ (zip3 reds op_accs res_chunks) $ \(op, accs, res_se) -> do
+            forM_ (zip reds res_chunks) $ \(op, res_se) -> do
               let lam = segBinOpLambda op
                   params = lambdaParams lam
-                  n = length accs
-                  x_params = take n params
-                  y_params = drop n params
-              dLParams params
-              forM_ (zip x_params accs) $ \(p, (acc, _)) ->
-                copyDWIM (paramName p) [] (Var acc) []
+                  ncomp = length (lambdaReturnType lam)
+                  x_params = take ncomp params
+                  y_params = drop ncomp params
               forM_ (zip y_params res_se) $ \(p, se) ->
                 copyDWIM (paramName p) [] se []
               compileStms mempty (bodyStms (lambdaBody lam)) $
-                forM_ (zip accs (bodyResult (lambdaBody lam))) $ \((acc, _), SubExpRes _ se) ->
-                  copyDWIM acc [] se []
-        forM_ (zip dest_pes all_accs) $ \(pe, (acc, _)) ->
-          copyDWIMFix (patElemName pe) outer_is (Var acc) []
-      pure ()
+                forM_ (zip x_params (bodyResult (lambdaBody lam))) $
+                  \(p, SubExpRes _ se) ->
+                    copyDWIM (paramName p) [] se []
+        forM_ (zip reds dest_chunks) $ \(op, pes) -> do
+          let lam = segBinOpLambda op
+              x_params = take (length pes) (lambdaParams lam)
+          forM_ (zip pes x_params) $ \(pe, p) ->
+            copyDWIMFix (patElemName pe) outer_is (Var (paramName p)) []
 
 zeroI64 :: Imp.Exp
 zeroI64 = Imp.ValueExp (Imp.IntValue (Imp.Int64Value 0))
-
-nonPrimOp :: SegBinOp GPUMem -> Bool
-nonPrimOp op = not $ all primType $ lambdaReturnType $ segBinOpLambda op
-
-compileSegRedArray ::
-  Pat LetDecMem ->
-  SegSpace ->
-  [SegBinOp GPUMem] ->
-  KernelBody GPUMem ->
-  ImpM GPUMem () Ascend.HostOp ()
-compileSegRedArray pat space reds kbody =
-  emitBatchKernel "segred" $ \_ -> do
-    dScope Nothing (scopeOfSegSpace space)
-    emit $ Imp.SetScalar (segFlat space) zeroI64
-    forM_ reds $ \op ->
-      dLParams (lambdaParams (segBinOpLambda op))
-    let dims = unSegSpace space
-        outer_dims = init dims
-        (red_idx, red_bound) = last dims
-        nreds = segBinOpResults reds
-        dest_pes = take nreds (patElems pat)
-        mapout_pes = drop nreds (patElems pat)
-        dest_chunks = segBinOpChunks reds dest_pes
-        full_is = map (Imp.le64 . fst) dims
-        outer_is = map (Imp.le64 . fst) outer_dims
-    withLoops outer_dims $ do
-      forM_ reds $ \op -> do
-        let lam = segBinOpLambda op
-            ncomp = length (segBinOpNeutral op)
-            x_params = take ncomp (lambdaParams lam)
-        forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
-          copyDWIM (paramName p) [] ne []
-      withLoop red_idx red_bound $ do
-        compileStms mempty (bodyStms kbody) $ do
-          let all_res = map kernelResultSubExp (bodyResult kbody)
-              (red_res, map_res) = splitAt nreds all_res
-              res_chunks = segBinOpChunks reds red_res
-          forM_ (zip mapout_pes map_res) $ \(pe, se) ->
-            copyDWIMFix (patElemName pe) full_is se []
-          forM_ (zip reds res_chunks) $ \(op, res_se) -> do
-            let lam = segBinOpLambda op
-                params = lambdaParams lam
-                ncomp = length (lambdaReturnType lam)
-                x_params = take ncomp params
-                y_params = drop ncomp params
-            forM_ (zip y_params res_se) $ \(p, se) ->
-              copyDWIM (paramName p) [] se []
-            compileStms mempty (bodyStms (lambdaBody lam)) $
-              forM_ (zip x_params (bodyResult (lambdaBody lam))) $
-                \(p, SubExpRes _ se) ->
-                  copyDWIM (paramName p) [] se []
-      forM_ (zip reds dest_chunks) $ \(op, pes) -> do
-        let lam = segBinOpLambda op
-            x_params = take (length pes) (lambdaParams lam)
-        forM_ (zip pes x_params) $ \(pe, p) ->
-          copyDWIMFix (patElemName pe) outer_is (Var (paramName p)) []
 
 compileSegScan ::
   Pat LetDecMem ->
@@ -421,21 +342,12 @@ compileSegScan pat lvl space scans kbody post_op
       compilerLimitationS "The Ascend backend supports only thread-level scans."
   | null (unSegSpace space) =
       compilerLimitationS "The Ascend backend encountered an empty scan space."
-  | any nonPrimOp scans || any ((> 0) . shapeRank . segBinOpShape) scans =
-      compileSegScanArray pat space scans kbody post_op
-  | otherwise = emitBatchKernel "segscan" $ \_ -> do
+  | otherwise = emitBatchKernel "segscan" $ do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
-      op_accs <- forM scans $ \op ->
-        forM (zip (segBinOpNeutral op) (lambdaReturnType (segBinOpLambda op))) $ \(ne, ty) ->
-          case ty of
-            Prim pt -> do
-              v <- dPrimS "scan_acc" pt
-              pure (v, ne)
-            _ ->
-              compilerLimitationS "The Ascend backend supports only primitive scan results."
-      let all_accs = concat op_accs
-          dims = unSegSpace space
+      forM_ scans $ \op ->
+        dLParams (lambdaParams (segBinOpLambda op))
+      let dims = unSegSpace space
           outer_dims = init dims
           (inner_idx, inner_bound) = last dims
           nscanres = segBinOpResults scans
@@ -443,118 +355,62 @@ compileSegScan pat lvl space scans kbody post_op
           dest_pes = patElems pat
           scan_dest_pes = take nscanres dest_pes
           map_dest_pes = drop nscanres dest_pes
-          full_is = map (Imp.le64 . fst) (unSegSpace space)
+          dest_chunks = segBinOpChunks scans scan_dest_pes
+          full_is = map (Imp.le64 . fst) dims
+          scan_acc_vars =
+            map paramName $
+              concatMap
+                ( \op ->
+                    let lam = segBinOpLambda op
+                     in take
+                          (length (lambdaReturnType lam))
+                          (lambdaParams lam)
+                )
+                scans
       withLoops outer_dims $ do
-        forM_ all_accs $ \(v, ne) -> copyDWIM v [] ne []
+        forM_ scans $ \op -> do
+          let lam = segBinOpLambda op
+              ncomp = length (lambdaReturnType lam)
+              x_params = take ncomp (lambdaParams lam)
+          forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
+            copyDWIM (paramName p) [] ne []
         withLoop inner_idx inner_bound $ do
           compileStms mempty (bodyStms kbody) $ do
             let all_res = map kernelResultSubExp (bodyResult kbody)
                 (scan_res, map_res) = splitAt nscanres all_res
                 res_chunks = segBinOpChunks scans scan_res
-            forM_ (zip3 scans op_accs res_chunks) $ \(op, accs, res_se) -> do
+            forM_ (zip scans res_chunks) $ \(op, res_se) -> do
               let lam = segBinOpLambda op
                   params = lambdaParams lam
-                  n = length accs
-                  x_params = take n params
-                  y_params = drop n params
-              dLParams params
-              forM_ (zip x_params accs) $ \(p, (acc, _)) ->
-                copyDWIM (paramName p) [] (Var acc) []
+                  ncomp = length (lambdaReturnType lam)
+                  x_params = take ncomp params
+                  y_params = drop ncomp params
               forM_ (zip y_params res_se) $ \(p, se) ->
                 copyDWIM (paramName p) [] se []
               compileStms mempty (bodyStms (lambdaBody lam)) $
-                forM_ (zip accs (bodyResult (lambdaBody lam))) $ \((acc, _), SubExpRes _ se) ->
-                  copyDWIM acc [] se []
+                forM_ (zip x_params (bodyResult (lambdaBody lam))) $
+                  \(p, SubExpRes _ se) ->
+                    copyDWIM (paramName p) [] se []
             if identity_post
               then do
-                forM_ (zip scan_dest_pes all_accs) $ \(pe, (acc, _)) ->
-                  copyDWIMFix (patElemName pe) full_is (Var acc) []
+                forM_ (zip scans dest_chunks) $ \(op, pes) -> do
+                  let lam = segBinOpLambda op
+                      x_params = take (length pes) (lambdaParams lam)
+                  forM_ (zip pes x_params) $ \(pe, p) ->
+                    copyDWIMFix (patElemName pe) full_is (Var (paramName p)) []
                 forM_ (zip map_dest_pes map_res) $ \(pe, se) ->
                   copyDWIMFix (patElemName pe) full_is se []
-              else applyPostOp post_op all_accs map_res full_is dest_pes
-      pure ()
+              else
+                applyPostOp post_op scan_acc_vars map_res full_is dest_pes
 
-compileSegScanArray ::
-  Pat LetDecMem ->
-  SegSpace ->
-  [SegBinOp GPUMem] ->
-  KernelBody GPUMem ->
-  SegPostOp GPUMem ->
-  ImpM GPUMem () Ascend.HostOp ()
-compileSegScanArray pat space scans kbody post_op =
-  emitBatchKernel "segscan" $ \_ -> do
-    dScope Nothing (scopeOfSegSpace space)
-    emit $ Imp.SetScalar (segFlat space) zeroI64
-    forM_ scans $ \op ->
-      dLParams (lambdaParams (segBinOpLambda op))
-    let dims = unSegSpace space
-        outer_dims = init dims
-        (inner_idx, inner_bound) = last dims
-        nscanres = segBinOpResults scans
-        identity_post = isIdentityPostOp post_op
-        dest_pes = patElems pat
-        scan_dest_pes = take nscanres dest_pes
-        map_dest_pes = drop nscanres dest_pes
-        full_is = map (Imp.le64 . fst) dims
-        scan_acc_vars =
-          concatMap
-            ( \op ->
-                let lam = segBinOpLambda op
-                 in take
-                      (length (lambdaReturnType lam))
-                      (lambdaParams lam)
-            )
-            scans
-    withLoops outer_dims $ do
-      forM_ scans $ \op -> do
-        let lam = segBinOpLambda op
-            ncomp = length (lambdaReturnType lam)
-            x_params = take ncomp (lambdaParams lam)
-        forM_ (zip x_params (segBinOpNeutral op)) $ \(p, ne) ->
-          copyDWIM (paramName p) [] ne []
-      withLoop inner_idx inner_bound $ do
-        compileStms mempty (bodyStms kbody) $ do
-          let all_res = map kernelResultSubExp (bodyResult kbody)
-              (scan_res, map_res) = splitAt nscanres all_res
-              res_chunks = segBinOpChunks scans scan_res
-          forM_ (zip scans res_chunks) $ \(op, res_se) -> do
-            let lam = segBinOpLambda op
-                params = lambdaParams lam
-                ncomp = length (lambdaReturnType lam)
-                x_params = take ncomp params
-                y_params = drop ncomp params
-            forM_ (zip y_params res_se) $ \(p, se) ->
-              copyDWIM (paramName p) [] se []
-            compileStms mempty (bodyStms (lambdaBody lam)) $
-              forM_ (zip x_params (bodyResult (lambdaBody lam))) $
-                \(p, SubExpRes _ se) ->
-                  copyDWIM (paramName p) [] se []
-          if identity_post
-            then do
-              let dest_chunks = segBinOpChunks scans scan_dest_pes
-              forM_ (zip scans dest_chunks) $ \(op, pes) -> do
-                let lam = segBinOpLambda op
-                    x_params = take (length pes) (lambdaParams lam)
-                forM_ (zip pes x_params) $ \(pe, p) ->
-                  copyDWIMFix (patElemName pe) full_is (Var (paramName p)) []
-              forM_ (zip map_dest_pes map_res) $ \(pe, se) ->
-                copyDWIMFix (patElemName pe) full_is se []
-            else
-              applyPostOpArray
-                post_op
-                (map paramName scan_acc_vars)
-                map_res
-                full_is
-                dest_pes
-
-applyPostOpArray ::
+applyPostOp ::
   SegPostOp GPUMem ->
   [VName] ->
   [SubExp] ->
   [Imp.TExp Int64] ->
   [PatElem LetDecMem] ->
   ImpM GPUMem () Ascend.KernelOp ()
-applyPostOpArray post_op acc_vars map_res is dest_pes = do
+applyPostOp post_op acc_vars map_res is dest_pes = do
   let lam = segPostOpLambda post_op
       params = lambdaParams lam
       nacc = length acc_vars
@@ -562,28 +418,6 @@ applyPostOpArray post_op acc_vars map_res is dest_pes = do
       map_params = drop nacc params
   dLParams params
   forM_ (zip acc_params acc_vars) $ \(p, acc) ->
-    copyDWIM (paramName p) [] (Var acc) []
-  forM_ (zip map_params map_res) $ \(p, se) ->
-    copyDWIM (paramName p) [] se []
-  compileStms mempty (bodyStms (lambdaBody lam)) $
-    forM_ (zip dest_pes (bodyResult (lambdaBody lam))) $ \(pe, SubExpRes _ se) ->
-      copyDWIMFix (patElemName pe) is se []
-
-applyPostOp ::
-  SegPostOp GPUMem ->
-  [(VName, SubExp)] ->
-  [SubExp] ->
-  [Imp.TExp Int64] ->
-  [PatElem LetDecMem] ->
-  ImpM GPUMem () Ascend.KernelOp ()
-applyPostOp post_op accs map_res is dest_pes = do
-  let lam = segPostOpLambda post_op
-      params = lambdaParams lam
-      nacc = length accs
-      acc_params = take nacc params
-      map_params = drop nacc params
-  dLParams params
-  forM_ (zip acc_params accs) $ \(p, (acc, _)) ->
     copyDWIM (paramName p) [] (Var acc) []
   forM_ (zip map_params map_res) $ \(p, se) ->
     copyDWIM (paramName p) [] se []
@@ -609,7 +443,7 @@ compileSegHist _pat lvl space ops kbody
       compilerLimitationS "The Ascend backend supports only thread-level histograms."
   | null (unSegSpace space) =
       compilerLimitationS "The Ascend backend encountered an empty histogram space."
-  | otherwise = emitBatchKernel "seghist" $ \_ -> do
+  | otherwise = emitBatchKernel "seghist" $ do
       dScope Nothing (scopeOfSegSpace space)
       emit $ Imp.SetScalar (segFlat space) zeroI64
       let dims = unSegSpace space
@@ -656,20 +490,6 @@ compileSegHist _pat lvl space ops kbody
               [] -> update
               _ -> sWhen (inBounds (Slice (map DimFix bucket_is)) bucket_dims) update
       pure ()
-
-collectKernelFailures :: Imp.Code Ascend.KernelOp -> [Ascend.KernelFailure]
-collectKernelFailures = go
-  where
-    go (Imp.Assert _ msg (loc, locs)) =
-      [ Ascend.KernelFailure msg $
-          T.unpack $ prettyStacktrace 0 $ map locText (loc : locs)
-      ]
-    go (x Imp.:>>: y) = go x ++ go y
-    go (Imp.For _ _ c) = go c
-    go (Imp.While _ c) = go c
-    go (Imp.If _ x y) = go x ++ go y
-    go (Imp.OnFailure x y) = go x ++ go y
-    go _ = []
 
 kernelArgsFor ::
   Imp.Code Ascend.KernelOp ->
