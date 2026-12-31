@@ -308,6 +308,7 @@ compileSegRed pat lvl space reds kbody
       compileSegRedArray pat space reds kbody
   | otherwise = emitBatchKernel "segred" $ \flat -> do
       dScope Nothing (scopeOfSegSpace space)
+      emit $ Imp.SetScalar (segFlat space) zeroI64
       op_accs <- forM reds $ \op ->
         forM (zip (segBinOpNeutral op) (lambdaReturnType (segBinOpLambda op))) $ \(ne, ty) ->
           case ty of
@@ -428,6 +429,7 @@ compileSegScan pat lvl space scans kbody post_op
       compileSegScanArray pat space scans kbody post_op
   | otherwise = emitBatchKernel "segscan" $ \flat -> do
       dScope Nothing (scopeOfSegSpace space)
+      emit $ Imp.SetScalar (segFlat space) zeroI64
       op_accs <- forM scans $ \op ->
         forM (zip (segBinOpNeutral op) (lambdaReturnType (segBinOpLambda op))) $ \(ne, ty) ->
           case ty of
@@ -575,6 +577,7 @@ compileSegHist pat lvl space ops kbody
       compilerLimitationS "The Ascend backend encountered an empty histogram space."
   | otherwise = emitBatchKernel "seghist" $ \flat -> do
       dScope Nothing (scopeOfSegSpace space)
+      emit $ Imp.SetScalar (segFlat space) zeroI64
       let dims = unSegSpace space
           segment_dims = init dims
           segment_is = map (Imp.le64 . fst) segment_dims
