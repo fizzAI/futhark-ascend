@@ -1284,26 +1284,34 @@ renderScalarCode deviceFuns kernel mret depth = go
     go (OnFailure body _) = go body
     go (DebugPrint _ _) = pure []
     go (TracePrint _) = pure []
-    go (Call [dst] fname args) =
-      case scalarCall deviceFuns kernel fname args of
-        Just expr -> do
-          let assign = ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
-              check
-                | fname `S.member` deviceFuns =
-                    [ "  if (((__gm__ int32_t*)failure_flag)[0] >= 0) { "
-                        ++ failReturn mret
-                        ++ " }"
-                    ]
-                | otherwise = []
-          pure (assign ++ check)
-        Nothing ->
+    go (Call dests fname args)
+      | fname `S.member` deviceFuns = do
+          let argStrs = map (kernelCallArg kernel) args
+              dstStrs = map (scalarName kernel) dests
+              allArgs = argStrs ++ dstStrs ++ ["failure_flag", "failure_args"]
+              call =
+                "  " ++ deviceFunName fname ++ "(" ++ intercalate ", " allArgs
+                  ++ ");"
+          pure
+            [ call,
+              "  if (((__gm__ int32_t*)failure_flag)[0] >= 0) { "
+                ++ failReturn mret
+                ++ " }"
+            ]
+      | [dst] <- dests =
+          case scalarCall kernel fname args of
+            Just expr ->
+              pure ["  " ++ scalarName kernel dst ++ " = " ++ expr ++ ";"]
+            Nothing ->
+              compilerLimitationS $
+                "Ascend scalar kernel does not support device call "
+                  ++ T.unpack (prettyText fname)
+                  ++ " yet."
+      | otherwise =
           compilerLimitationS $
-            "Ascend scalar kernel does not support device call "
+            "Ascend scalar kernel does not support multi-result device call "
               ++ T.unpack (prettyText fname)
               ++ " yet."
-    go (Call _ fname _) =
-      compilerLimitationS $
-        "Ascend scalar kernel does not support multi-result device call " ++ T.unpack (prettyText fname) ++ " yet."
     go (GetUserParam {}) =
       compilerLimitationS "Ascend scalar kernel does not support user parameters inside kernels."
     go (DeclareArray v pt vs) =
@@ -1592,33 +1600,23 @@ scalarUnOp op x = case op of
   FSignum Float16 -> "futhark_f2h(futhark_sign32(futhark_math_a, futhark_math_b, futhark_h2f(" ++ x ++ ")))"
   FSignum _ -> "futhark_sign32(futhark_math_a, futhark_math_b, " ++ x ++ ")"
 
-scalarCall :: S.Set Name -> Ascend.Kernel -> Name -> [Arg] -> Maybe String
-scalarCall deviceFuns kernel fname args =
+kernelCallArg :: Ascend.Kernel -> Arg -> String
+kernelCallArg kernel (ExpArg e) = scalarExp kernel e
+kernelCallArg kernel (MemArg v) = "(GM_ADDR)" ++ memName kernel v
+
+scalarCall :: Ascend.Kernel -> Name -> [Arg] -> Maybe String
+scalarCall kernel fname args =
   case mapM scalarArg args of
     Just as -> case mkName rawName as of
       Just r -> Just r
       Nothing ->
         if "16" `isSuffixOf` rawName
-          then case mkF16 rawName as of
-            Just r -> Just r
-            Nothing -> userCall
-          else userCall
-    Nothing -> userCall
+          then mkF16 rawName as
+          else Nothing
+    Nothing -> Nothing
   where
     scalarArg (ExpArg e) = Just (scalarExp kernel e)
     scalarArg (MemArg _) = Nothing
-    userCall
-      | fname `S.member` deviceFuns =
-          Just $
-            deviceFunName fname
-              ++ "("
-              ++ intercalate
-                ", "
-                (map callArg args ++ ["failure_flag", "failure_args"])
-              ++ ")"
-      | otherwise = Nothing
-    callArg (ExpArg e) = scalarExp kernel e
-    callArg (MemArg v) = "(GM_ADDR)" ++ memName kernel v
     rawName = T.unpack (prettyText fname)
     ucall api x = api ++ "(futhark_math_a, futhark_math_b, " ++ x ++ ")"
     bcall api x y = api ++ "(futhark_math_a, futhark_math_b, futhark_math_c, " ++ x ++ ", " ++ y ++ ")"
@@ -1714,8 +1712,8 @@ renderDeviceFunction ::
   Ascend.FunctionT Ascend.HostOp ->
   (String, [String], [(Int, Ascend.KernelFailure)])
 renderDeviceFunction deviceFuns base name fn =
-  case Ascend.functionOutput fn of
-    [Ascend.ScalarParam outv outpt] ->
+  case functionOutputs of
+    Just outs ->
       let inputs = Ascend.functionInput fn
           kargs = map paramToKArg inputs
           dummyFlat = VName (nameFromString "futhark_dev_unused") (-1)
@@ -1729,19 +1727,26 @@ renderDeviceFunction deviceFuns base name fn =
                 Ascend.kernelFailures = [],
                 Ascend.kernelBody = Ascend.Skip
               }
-          params =
+          input_params =
             [ case arg of
                 Ascend.ScalarKArg _ pt -> cType pt ++ " " ++ argParamName arg i
                 Ascend.MemKArg {} -> "GM_ADDR " ++ argParamName arg i
               | (i, arg) <- zip [(0 :: Int) ..] kargs
             ]
+          output_params =
+            [ cType pt ++ " &out" ++ show i
+              | (i, (_, pt)) <- zip [(0 :: Int) ..] outs
+            ]
+          params =
+            input_params
+              ++ output_params
               ++ ["GM_ADDR failure_flag", "GM_ADDR failure_args"]
           bodyLines =
             evalState
               ( renderScalarCode
                   deviceFuns
                   pseudoKernel
-                  (Just outpt)
+                  Nothing
                   0
                   (Ascend.functionBody fn)
               )
@@ -1752,35 +1757,48 @@ renderDeviceFunction deviceFuns base name fn =
                   zip [(0 :: Int) ..] $
                     codeFailures (Ascend.functionBody fn)
             ]
+          decls =
+            [ "  " ++ cType pt ++ " " ++ localIdent outv ++ ";"
+              | (outv, pt) <- outs
+            ]
+          out_assigns =
+            [ "  out" ++ show i ++ " = " ++ localIdent outv ++ ";"
+              | (i, (outv, _)) <- zip [(0 :: Int) ..] outs
+            ]
           proto =
-            "extern \"C\" __aicore__ inline "
-              ++ cType outpt
-              ++ " "
+            "__aicore__ inline void "
               ++ deviceFunName name
               ++ "("
               ++ intercalate ", " params
               ++ ");"
           lines =
-            [ "extern \"C\" __aicore__ inline "
-                ++ cType outpt
-                ++ " "
+            [ "__aicore__ inline void "
                 ++ deviceFunName name
                 ++ "("
                 ++ intercalate ", " params
-                ++ ") {",
-              "  "
-                ++ cType outpt
-                ++ " "
-                ++ localIdent outv
-                ++ ";"
+                ++ ") {"
             ]
+              ++ decls
               ++ bodyLines
-              ++ ["  return " ++ localIdent outv ++ ";", "}"]
+              ++ out_assigns
+              ++ ["}"]
        in (proto, lines, failures)
-    _ ->
+    Nothing ->
       compilerLimitationS
-        "Ascend backend supports only single scalar-result device functions."
+        "Ascend backend supports only scalar device function results."
   where
+    functionOutputs =
+      case Ascend.functionOutput fn of
+        [] -> Just []
+        outs
+          | all isScalar outs ->
+              Just
+                [ (outv, pt)
+                  | Ascend.ScalarParam outv pt <- outs
+                ]
+          | otherwise -> Nothing
+    isScalar (Ascend.ScalarParam {}) = True
+    isScalar (Ascend.MemParam {}) = False
     paramToKArg (Ascend.ScalarParam v pt) = Ascend.ScalarKArg v pt
     paramToKArg (Ascend.MemParam v sp) = Ascend.MemKArg v sp
 
